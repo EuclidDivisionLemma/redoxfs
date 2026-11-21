@@ -217,7 +217,7 @@ fn filesystem_by_path(
                 log::debug!(
                     "opened filesystem on {} with uuid {}",
                     path,
-                    Uuid::from_bytes(filesystem.header.uuid()).hyphenated()
+                    filesystem.with_header(|h| Uuid::from_bytes(h.uuid()).hyphenated())
                 );
 
                 return Some((path.to_string(), filesystem));
@@ -278,7 +278,8 @@ fn filesystem_by_uuid(
                                                 if let Some((path, filesystem)) =
                                                     filesystem_by_path(&path, block_opt, true)
                                                 {
-                                                    if &filesystem.header.uuid() == uuid.as_bytes()
+                                                    if &filesystem.with_header(|h| h.uuid)
+                                                        == uuid.as_bytes()
                                                     {
                                                         log::debug!(
                                                             "filesystem on {} matches uuid {}",

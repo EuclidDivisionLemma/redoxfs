@@ -102,14 +102,17 @@ fn main() {
         ctime.subsec_nanos(),
     ) {
         Ok(filesystem) => {
-            let uuid = Uuid::from_bytes(filesystem.header.uuid());
-            eprintln!(
-                "redoxfs-mkfs: created filesystem on {}, reserved {} blocks, size {} MB, uuid {}",
-                disk_path,
-                filesystem.block,
-                filesystem.header.size() / 1000 / 1000,
-                uuid.hyphenated()
-            );
+            let header = filesystem.with_header(|header| {
+                let uuid = Uuid::from_bytes(header.uuid());
+                eprintln!(
+                    "redoxfs-mkfs: created filesystem on {}, reserved {} blocks, size {} MB, uuid {}",
+                    disk_path,
+                    filesystem.block,
+                    header.size() / 1000 / 1000,
+                    uuid.hyphenated()
+                );
+                uuid
+            });
         }
         Err(err) => {
             eprintln!(

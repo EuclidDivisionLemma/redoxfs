@@ -495,8 +495,8 @@ impl<D: Disk> Filesystem for Fuse<'_, D> {
 
     fn statfs(&mut self, _req: &Request, _ino: u64, reply: ReplyStatfs) {
         let bsize = BLOCK_SIZE;
-        let blocks = self.fs.header.size() / bsize;
-        let bfree = self.fs.allocator().free();
+        let blocks = self.fs.with_header(|h| h.size()) / bsize;
+        let bfree = self.fs.with_allocator(|a| a.free());
         reply.statfs(blocks, bfree, bfree, 0, 0, bsize as u32, 256, 0);
     }
 

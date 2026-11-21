@@ -36,13 +36,13 @@ where
 #[test]
 fn many_create_remove_should_not_increase_size() {
     with_redoxfs(|mut fs| {
-        let initially_free = fs.allocator().free();
+        let initially_free = fs.with_allocator(|a| a.free());
         let tree_ptr = TreePtr::<Node>::root();
         let name = "test";
 
         // Iterate over 255 times to prove deleted files don't retain space within the node tree
         // Iterate to an ALLOC_GC_THRESHOLD boundary to ensure the allocator GC reclaims space
-        let start = fs.header.generation.to_ne();
+        let start = fs.with_header(|he| he.generation.to_ne());
         let end = start + ALLOC_GC_THRESHOLD;
         let end = end - (end % ALLOC_GC_THRESHOLD) + 1 + ALLOC_GC_THRESHOLD;
         for i in start..end {
@@ -61,7 +61,7 @@ fn many_create_remove_should_not_increase_size() {
         }
 
         // Any value greater than 0 indicates a storage leak
-        let diff = initially_free - fs.allocator().free();
+        let diff = initially_free - fs.with_allocator(|a| a.free());
         assert_eq!(diff, 0);
     });
 }
@@ -70,7 +70,7 @@ fn many_create_remove_should_not_increase_size() {
 fn many_create_then_many_remove_should_not_increase_size() {
     with_redoxfs(|mut fs| {
         let tree_ptr = TreePtr::<Node>::root();
-        let initially_free = fs.allocator().free();
+        let initially_free = fs.with_allocator(|a| a.free());
         let initial_size = fs.tx(|tx| tx.read_tree(tree_ptr)).unwrap().data().size();
 
         let end = 3000;
@@ -102,7 +102,7 @@ fn many_create_then_many_remove_should_not_increase_size() {
 
         // Any value greater than 0 indicates a storage leak
         let _ = fs.tx(|tx| tx.sync(true));
-        let diff = initially_free - fs.allocator().free();
+        let diff = initially_free - fs.with_allocator(|a| a.free());
         assert_eq!(diff, 0);
     });
 }

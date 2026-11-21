@@ -6,7 +6,9 @@ use core::{
     cmp::min,
     mem,
     ops::{Deref, DerefMut},
+    sync::atomic::AtomicBool,
 };
+use spin::Mutex;
 use syscall::error::{
     EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ERANGE, Error, Result,
 };
@@ -64,7 +66,7 @@ impl AllocCtx for TreeData<Node> {
 }
 
 pub struct Transaction<'a, D: Disk> {
-    fs: &'a mut FileSystem<D>,
+    fs: &'a FileSystem<D>,
     //TODO: make private
     pub header: Header,
     //TODO: make private
@@ -76,9 +78,9 @@ pub struct Transaction<'a, D: Disk> {
 }
 
 impl<'a, D: Disk> Transaction<'a, D> {
-    pub(crate) fn new(fs: &'a mut FileSystem<D>) -> Self {
-        let header = fs.header;
-        let allocator = fs.allocator.clone();
+    pub(crate) fn new(fs: &'a FileSystem<D>) -> Self {
+        let header = fs.with_header(|h| *h);
+        let allocator = fs.with_allocator(|a| a.clone());
         Self {
             fs,
             header,
@@ -92,9 +94,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
     pub fn commit(mut self, squash: bool) -> Result<()> {
         self.sync(squash)?;
-        self.fs.header = self.header;
-        self.fs.allocator = self.allocator;
-        Ok(())
+        self.fs.with_header_mut(|h| *h = self.header);
+        self.fs.with_allocator_mut(|a| *a = self.allocator);
+        Ok::<_, Error>(())
     }
 
     //
@@ -668,7 +670,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         self.header.tree = l3_ptr;
         self.header_changed = true;
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     pub fn sync_trees<T: Deref<Target = [u8]>>(&mut self, nodes: &[TreeData<T>]) -> Result<()> {
@@ -707,7 +709,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             self.header_changed = true;
         }
 
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     pub fn sync_tree<T: Deref<Target = [u8]>>(&mut self, node: TreeData<T>) -> Result<()> {
@@ -743,7 +745,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             };
             self.child_nodes_inner(htree_root.data(), children, htree_levels.max(1))?;
         }
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     fn child_nodes_inner(
@@ -769,7 +771,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             }
         }
 
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     /// Find a node that is a child of the `parent_ptr` and is named `name`.
@@ -994,7 +996,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             level_data_mut(&mut parent)?.level0[1] = htree_root.data().ptrs[0].ptr;
         }
         self.sync_trees(&[parent, node])?;
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     fn link_node_inner(
@@ -1205,13 +1207,15 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
     /// Notify of node open, for tracking node usage
     pub fn on_open_node(&mut self, node_ptr: TreePtr<Node>) -> Result<()> {
-        let entry = self.fs.node_usages.entry(node_ptr.id()).or_insert(0);
-        *entry = entry.checked_add(1).ok_or_else(|| {
-            #[cfg(feature = "log")]
-            log::error!("node {} usage overflow", node_ptr.id());
-            Error::new(EINVAL)
-        })?;
-        Ok(())
+        self.fs.with_node_usages_mut(|nu| {
+            let entry = nu.entry(node_ptr.id()).or_insert(0);
+            *entry = entry.checked_add(1).ok_or_else(|| {
+                #[cfg(feature = "log")]
+                log::error!("node {} usage overflow", node_ptr.id());
+                Error::new(EINVAL)
+            })?;
+            Ok::<_, Error>(())
+        })
     }
 
     /// Notify of node close, for tracking node usage. Delete node if it is in
@@ -1220,30 +1224,33 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// Returns `Ok(true)` if the node was deleted
     pub fn on_close_node(&mut self, node_ptr: TreePtr<Node>) -> Result<()> {
         // Subtract from usages and return if not zero
-        match self.fs.node_usages.get_mut(&node_ptr.id()) {
-            Some(entry) => {
-                *entry = entry.checked_sub(1).ok_or_else(|| {
+        self.fs.with_node_usages_mut(|node_usages| {
+            match node_usages.get_mut(&node_ptr.id()) {
+                Some(entry) => {
+                    *entry = entry.checked_sub(1).ok_or_else(|| {
+                        #[cfg(feature = "log")]
+                        log::error!("node {} usage underflow", node_ptr.id());
+                        Error::new(EINVAL)
+                    })?;
+                    if *entry > 0 {
+                        // Node still in use
+                        return Ok::<_, Error>(());
+                    }
+                }
+                None => {
                     #[cfg(feature = "log")]
-                    log::error!("node {} usage underflow", node_ptr.id());
-                    Error::new(EINVAL)
-                })?;
-                if *entry > 0 {
-                    // Node still in use
-                    return Ok(());
+                    log::error!(
+                        "tried to close node {} that is not already open",
+                        node_ptr.id()
+                    );
+                    return Ok::<_, Error>(());
                 }
             }
-            None => {
-                #[cfg(feature = "log")]
-                log::error!(
-                    "tried to close node {} that is not already open",
-                    node_ptr.id()
-                );
-                return Ok(());
-            }
-        }
 
-        // Remove node usages entry
-        self.fs.node_usages.remove(&node_ptr.id());
+            // Remove node usages entry
+            node_usages.remove(&node_ptr.id());
+            Ok::<_, Error>(())
+        })?;
 
         // Check for node in release list and delete it
         self.release_unused_nodes()
@@ -1274,7 +1281,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
             let mut empty = true;
             for entry in release.data_mut().entries.iter_mut() {
                 if !entry.is_null() {
-                    let usages = self.fs.node_usages.get(&entry.id()).copied().unwrap_or(0);
+                    let usages = self
+                        .fs
+                        .with_node_usages(|no| no.get(&entry.id()).copied().unwrap_or(0));
                     if usages == 0 {
                         release_nodes.push(*entry);
                         *entry = TreePtr::default();
@@ -1308,7 +1317,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             self.release_node(node_ptr)?;
         }
 
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     /// Removes node if usages are zero, adds it to release list if usages are
@@ -1316,10 +1325,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
     pub fn release_node(&mut self, node_ptr: TreePtr<Node>) -> Result<()> {
         let usages = self
             .fs
-            .node_usages
-            .get(&node_ptr.id())
-            .copied()
-            .unwrap_or(0);
+            .with_node_usages(|no| no.get(&node_ptr.id()).copied().unwrap_or(0));
         if usages > 0 {
             let mut release = unsafe { self.read_block_or_empty(self.header.release)? };
 
@@ -1351,7 +1357,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 self.deallocate(&mut FsCtx, node_addr);
             }
         }
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     fn remove_node_inner(
@@ -1403,7 +1409,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     let size = parent_dir_node.data().size() - record_byte_size;
                     parent_dir_node.data_mut().set_size(size);
                 }
-                return Ok(());
+                return Ok::<_, Error>(());
             } else {
                 let htree_ptr: BlockPtr<HTreeNode<RecordRaw>> = unsafe { entry_ptr.ptr.cast() };
                 let mut htree_node = self.read_block(htree_ptr)?;
@@ -1443,7 +1449,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     let size = parent_dir_node.data().size() - record_byte_size;
                     parent_dir_node.data_mut().set_size(size);
                 }
-                return Ok(());
+                return Ok::<_, Error>(());
             }
         }
         Err(Error::new(ENOENT))
@@ -1462,7 +1468,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         if let Ok(new) = self.find_node(new_parent_ptr, new_name) {
             // Move to same name, return
             if new.id() == orig.id() {
-                return Ok(());
+                return Ok::<_, Error>(());
             }
 
             // Remove new name
@@ -1485,7 +1491,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             orig.data().mode() & Node::MODE_TYPE,
         )?;
 
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     pub fn rename_node_no_replace(
@@ -1514,7 +1520,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             orig.data().mode() & Node::MODE_TYPE,
         )?;
 
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     fn check_name(&mut self, parent_ptr: &TreePtr<Node>, name: &str) -> Result<()> {
@@ -1531,7 +1537,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             return Err(Error::new(EEXIST));
         }
 
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     /// Get a pointer to a the record of `node` with the given offset.
@@ -1659,7 +1665,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 }
             }
 
-            Ok(())
+            Ok::<_, Error>(())
         }
     }
 
@@ -1714,7 +1720,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             }
         }
 
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     pub fn read_node_inner(
@@ -1883,7 +1889,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             self.sync_tree(node)?;
         }
 
-        Ok(())
+        Ok::<_, Error>(())
     }
 
     fn write_node_inner_records(
@@ -1920,7 +1926,11 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 let decomp_level = record.addr().level();
                 if decomp_level.0 > 0 {
                     assert_eq!(decomp_level.bytes(), record.data().len() as u64);
-                    match lz4_flex::compress_into(record.data(), &mut self.fs.compress_cache) {
+
+                    match self
+                        .fs
+                        .with_compress_cache_mut(|cc| lz4_flex::compress_into(record.data(), cc))
+                    {
                         Ok(comp_len) => {
                             let total_len = comp_len + 2;
                             // Maximum compressed record size is 64 KiB
@@ -1932,8 +1942,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
                                         // First two bytes store compressed data length
                                         comp[0] = comp_len as u8;
                                         comp[1] = (comp_len >> 8) as u8;
-                                        comp[2..total_len]
-                                            .copy_from_slice(&self.fs.compress_cache[..comp_len]);
+                                        self.fs.with_compress_cache(|cc| {
+                                            comp[2..total_len].copy_from_slice(&cc[..comp_len])
+                                        });
                                         record = BlockData::new(
                                             BlockAddr::null(BlockMeta::new_compressed(
                                                 comp_level,

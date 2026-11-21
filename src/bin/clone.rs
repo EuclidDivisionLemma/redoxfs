@@ -113,8 +113,8 @@ fn main() {
         }
     };
 
-    let size_old = fs_old.header.size();
-    let free_old = fs_old.allocator().free() * redoxfs::BLOCK_SIZE;
+    let size_old = fs_old.with_header(|header| header.size());
+    let free_old = fs_old.with_allocator(|a| a.free()) * redoxfs::BLOCK_SIZE;
     let used_old = size_old - free_old;
     let mut last_percent = 0;
     let clone_res = clone(&mut fs_old, &mut fs, move |used| {
@@ -141,9 +141,8 @@ fn main() {
         }
     }
 
-    let uuid = Uuid::from_bytes(fs.header.uuid());
-    let size = fs.header.size();
-    let free = fs.allocator().free() * redoxfs::BLOCK_SIZE;
+    let (uuid, size) = fs.with_header(|header| (Uuid::from_bytes(header.uuid()), header.size()));
+    let free = fs.with_allocator(|a| a.free()) * redoxfs::BLOCK_SIZE;
     let used = size - free;
     println!("redoxfs-clone: created filesystem on {}", disk_path,);
     println!("\treserved: {} blocks", fs.block);

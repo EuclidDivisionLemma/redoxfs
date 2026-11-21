@@ -89,14 +89,17 @@ fn main() {
                 process::exit(1);
             }
 
-            let uuid = Uuid::from_bytes(fs.header.uuid());
-            println!(
-                "redoxfs-ar: created filesystem on {}, reserved {} blocks, size {} MB, uuid {}",
-                disk_path,
-                fs.block,
-                fs.header.size() / 1000 / 1000,
-                uuid.hyphenated()
-            );
+            let uuid = fs.with_header(|header| {
+                let uuid = Uuid::from_bytes(header.uuid());
+                println!(
+                    "redoxfs-ar: created filesystem on {}, reserved {} blocks, size {} MB, uuid {}",
+                    disk_path,
+                    fs.block,
+                    header.size() / 1000 / 1000,
+                    uuid.hyphenated()
+                );
+                uuid
+            });
         }
         Err(err) => {
             println!(

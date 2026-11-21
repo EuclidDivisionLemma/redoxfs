@@ -36,7 +36,7 @@ fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(), Strin
     })
     .map_err(|err| format!("failed to read alloc log: {}", err))?;
 
-    let old_size = fs.header.size();
+    let old_size = fs.with_header(|h| h.size());
     let min_size = if let Some(entry) = last_free {
         entry.index() * redoxfs::BLOCK_SIZE
     } else {
@@ -109,17 +109,18 @@ fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(), Strin
 
     // Allocate or deallocate blocks as needed
     unsafe {
-        let allocator = fs.allocator_mut();
-        for index in start..end {
-            if shrink {
-                //TODO: replace assert with error?
-                let addr = BlockAddr::new(index as u64, BlockMeta::default());
-                assert_eq!(allocator.allocate_exact(addr), Some(addr));
-            } else {
-                let addr = BlockAddr::new(index as u64, BlockMeta::default());
-                allocator.deallocate(addr);
+        fs.with_allocator_mut(|allocator| {
+            for index in start..end {
+                if shrink {
+                    //TODO: replace assert with error?
+                    let addr = BlockAddr::new(index as u64, BlockMeta::default());
+                    assert_eq!(allocator.allocate_exact(addr), Some(addr));
+                } else {
+                    let addr = BlockAddr::new(index as u64, BlockMeta::default());
+                    allocator.deallocate(addr);
+                }
             }
-        }
+        });
     }
 
     fs.tx(|tx| {
@@ -183,9 +184,8 @@ fn main() {
         }
     }
 
-    let uuid = Uuid::from_bytes(fs.header.uuid());
-    let size = fs.header.size();
-    let free = fs.allocator().free() * redoxfs::BLOCK_SIZE;
+    let (uuid, size) = fs.with_header(|header| (Uuid::from_bytes(header.uuid()), header.size()));
+    let free = fs.with_allocator(|a| a.free()) * redoxfs::BLOCK_SIZE;
     let used = size - free;
     println!("redoxfs-resize: resized filesystem on {}", disk_path);
     println!("\tuuid: {}", uuid.hyphenated());

@@ -1,8 +1,11 @@
+use core::cell::Cell;
+
 use aes::Aes128;
 use alloc::{
     collections::{BTreeMap, VecDeque},
     vec,
 };
+use spin::{Mutex, MutexGuard};
 use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::{Xts128, get_tweak_default};
 
@@ -24,11 +27,11 @@ pub struct FileSystem<D: Disk> {
     //TODO: make private
     pub block: u64,
     //TODO: make private
-    pub header: Header,
-    pub(crate) allocator: Allocator,
+    header: Mutex<Header>,
+    allocator: Mutex<Allocator>,
     pub(crate) cipher_opt: Option<Xts128<Aes128>>,
-    pub(crate) compress_cache: Vec<u8>,
-    pub node_usages: BTreeMap<u32, u64>,
+    compress_cache: Mutex<Vec<u8>>,
+    node_usages: Mutex<BTreeMap<u32, u64>>,
 }
 
 impl<D: Disk> FileSystem<D> {
@@ -90,11 +93,11 @@ impl<D: Disk> FileSystem<D> {
             let mut fs = FileSystem {
                 disk,
                 block,
-                header,
-                allocator: Allocator::default(),
+                header: Mutex::new(header),
+                allocator: Mutex::new(Allocator::default()),
                 cipher_opt,
-                compress_cache: compress_cache(),
-                node_usages: BTreeMap::new(),
+                compress_cache: Mutex::new(compress_cache()),
+                node_usages: Mutex::new(BTreeMap::new()),
             };
 
             unsafe { fs.reset_allocator()? };
@@ -173,15 +176,15 @@ impl<D: Disk> FileSystem<D> {
         let mut fs = FileSystem {
             disk,
             block: block_offset,
-            header,
-            allocator: Allocator::default(),
+            header: Mutex::new(header),
+            allocator: Mutex::new(Allocator::default()),
             cipher_opt,
-            compress_cache: compress_cache(),
-            node_usages: BTreeMap::new(),
+            compress_cache: Mutex::new(compress_cache()),
+            node_usages: Mutex::new(BTreeMap::new()),
         };
 
         // Write header generation zero
-        let count = unsafe { fs.disk.write_at(fs.block, &fs.header)? };
+        let count = unsafe { fs.disk.write_at(fs.block, &fs.header.get_mut())? };
         if count != core::mem::size_of_val(&fs.header) {
             // Wrote wrong number of bytes
             #[cfg(feature = "log")]
@@ -239,20 +242,51 @@ impl<D: Disk> FileSystem<D> {
     }
 
     /// start a filesystem transaction, required for making any changes
-    pub fn tx<F: FnOnce(&mut Transaction<D>) -> Result<T>, T>(&mut self, f: F) -> Result<T> {
+    pub fn tx<F: FnOnce(&mut Transaction<D>) -> Result<T>, T>(&self, f: F) -> Result<T> {
         let mut tx = Transaction::new(self);
         let t = f(&mut tx)?;
         tx.commit(false)?;
         Ok(t)
     }
 
-    pub fn allocator(&self) -> &Allocator {
-        &self.allocator
+    pub fn with_allocator<T>(&self, f: impl FnOnce(&Allocator) -> T) -> T {
+        let allocator = self.allocator.lock();
+        f(&allocator)
     }
 
-    /// Unsafe as it can corrupt the filesystem
-    pub unsafe fn allocator_mut(&mut self) -> &mut Allocator {
-        &mut self.allocator
+    pub fn with_allocator_mut<T>(&self, f: impl FnOnce(&mut Allocator) -> T) -> T {
+        let mut allocator = self.allocator.lock();
+        f(&mut allocator)
+    }
+
+    pub fn with_node_usages<T>(&self, f: impl FnOnce(&BTreeMap<u32, u64>) -> T) -> T {
+        let node_usages = self.node_usages.lock();
+        f(&node_usages)
+    }
+
+    pub fn with_node_usages_mut<T>(&self, f: impl FnOnce(&mut BTreeMap<u32, u64>) -> T) -> T {
+        let mut node_usages = self.node_usages.lock();
+        f(&mut node_usages)
+    }
+
+    pub fn with_header<T>(&self, f: impl FnOnce(&Header) -> T) -> T {
+        let header = self.header.lock();
+        f(&header)
+    }
+
+    pub fn with_header_mut<T>(&self, f: impl FnOnce(&mut Header) -> T) -> T {
+        let mut header = self.header.lock();
+        f(&mut header)
+    }
+
+    pub fn with_compress_cache<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
+        let cc = self.compress_cache.lock();
+        f(&cc)
+    }
+
+    pub fn with_compress_cache_mut<T>(&self, f: impl FnOnce(&mut [u8]) -> T) -> T {
+        let mut cc = self.compress_cache.lock();
+        f(&mut cc)
     }
 
     /// Reset allocator to state stored on disk
@@ -260,7 +294,7 @@ impl<D: Disk> FileSystem<D> {
     /// # Safety
     /// Unsafe, it must only be called when opening the filesystem
     unsafe fn reset_allocator(&mut self) -> Result<()> {
-        self.allocator = Allocator::default();
+        self.with_allocator_mut(|a| *a = Allocator::default());
 
         // To avoid having to update all prior alloc blocks, there is only a previous pointer
         // This means we need to roll back all allocations. Currently we do this by reading the
@@ -285,13 +319,16 @@ impl<D: Disk> FileSystem<D> {
                         //TODO: replace assert with error?
                         let addr =
                             unsafe { BlockAddr::new(index + i as u64, BlockMeta::default()) };
-                        assert_eq!(self.allocator.allocate_exact(addr), Some(addr));
+                        assert_eq!(
+                            self.with_allocator_mut(|a| a.allocate_exact(addr)),
+                            Some(addr)
+                        );
                     }
                 } else {
                     for i in 0..count {
                         let addr =
                             unsafe { BlockAddr::new(index + i as u64, BlockMeta::default()) };
-                        self.allocator.deallocate(addr);
+                        self.with_allocator_mut(|a| a.deallocate(addr));
                     }
                 }
             }
@@ -300,7 +337,7 @@ impl<D: Disk> FileSystem<D> {
         Ok(())
     }
 
-    pub(crate) fn decrypt(&mut self, data: &mut [u8], addr: BlockAddr) -> bool {
+    pub(crate) fn decrypt(&self, data: &mut [u8], addr: BlockAddr) -> bool {
         if let Some(ref cipher) = self.cipher_opt {
             cipher.decrypt_area(
                 data,
@@ -315,7 +352,7 @@ impl<D: Disk> FileSystem<D> {
         }
     }
 
-    pub(crate) fn encrypt(&mut self, data: &mut [u8], addr: BlockAddr) -> bool {
+    pub(crate) fn encrypt(&self, data: &mut [u8], addr: BlockAddr) -> bool {
         if let Some(ref cipher) = self.cipher_opt {
             cipher.encrypt_area(
                 data,

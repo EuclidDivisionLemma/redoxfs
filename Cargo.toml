@@ -95,7 +95,7 @@ redox-rings = { git = "https://gitlab.redox-os.org/redox-os/redox-rings.git", fe
     "userspace",
     "sync",
 ] }
-libredox = { version = "0.1.20", optional = true }
+libredox = { version = "0.2.0", optional = true }
 redox-path = "0.4.1"
 redox-scheme = { version = "0.12", optional = true }
 redox-buffer-pool = { git = "https://gitlab.redox-os.org/redox-os/redox-buffer-pool.git" }

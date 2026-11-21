@@ -1078,8 +1078,8 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     fn fstatvfs(&mut self, id: usize, stat: &mut StatVfs, _ctx: &CallerCtx) -> Result<()> {
         let _file = Handle::get_resource(self.handles.get(&id))?;
         stat.f_bsize = BLOCK_SIZE as u32;
-        stat.f_blocks = self.fs.header.size() / (stat.f_bsize as u64);
-        stat.f_bfree = self.fs.allocator().free();
+        stat.f_blocks = self.fs.with_header(|h| h.size()) / (stat.f_bsize as u64);
+        stat.f_bfree = self.fs.with_allocator(|a| a.free());
         stat.f_bavail = stat.f_bfree;
 
         Ok(())
