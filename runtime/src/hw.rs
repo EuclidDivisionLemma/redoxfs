@@ -2,14 +2,30 @@
 pub use os::*;
 use std::{collections::HashMap, fmt::Debug};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Bitset(Vec<u8>);
+
+unsafe impl Send for Bitset {}
 
 #[derive(Debug)]
 pub struct HwInfo {
     cpuset: Bitset,
     numa_set: Bitset,
     cpu_numa_map: HashMap<usize, usize>,
+}
+
+impl HwInfo {
+    pub fn cpuset(&self) -> &Bitset {
+        &self.cpuset
+    }
+
+    pub fn nodeset(&self) -> &Bitset {
+        &self.numa_set
+    }
+
+    pub fn map(&self) -> &HashMap<usize, usize> {
+        &self.cpu_numa_map
+    }
 }
 
 impl Bitset {
@@ -28,15 +44,21 @@ impl Bitset {
     }
 
     #[allow(unused)]
-    fn set(&mut self, i: usize) {
+    pub fn set(&mut self, i: usize) {
         let (a, b) = (i / 8, i % 8);
         self.0[a] |= 1 << b;
     }
 
     #[allow(unused)]
-    fn clear(&mut self, i: usize) {
+    pub fn clear(&mut self, i: usize) {
         let (a, b) = (i / 8, i % 8);
         self.0[a] &= !(1 << b);
+    }
+
+    pub fn empty(num_bits: usize) -> Self {
+        let mut bitset = Self(Vec::new());
+        bitset.0.resize(num_bits.div_ceil(8), 0);
+        bitset
     }
 }
 
