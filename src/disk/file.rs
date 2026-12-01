@@ -64,6 +64,7 @@ impl DiskFile {
     }
 }
 
+#[async_trait::async_trait(?Send)]
 impl Disk for DiskFile {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         self.file.read_at(buffer, block * BLOCK_SIZE).or_eio()

@@ -36,6 +36,7 @@ impl DiskSparse {
     }
 }
 
+#[async_trait::async_trait(?Send)]
 impl Disk for DiskSparse {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         try_disk!(self.file.seek(SeekFrom::Start(block * BLOCK_SIZE)));

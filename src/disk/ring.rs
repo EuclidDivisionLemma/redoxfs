@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::os::fd::IntoRawFd;
 use std::ptr::NonNull;
 
+use futures_lite::future::yield_now;
 use libc::O_NONBLOCK;
 use libredox::{Fd, flag};
 use redox_buffer_pool::{AllocationStrategy, NoHandle};
@@ -213,7 +214,7 @@ impl DiskRing {
                 if !notified {
                     notify_on_tail(&mut notified, &mut self.sq);
                 }
-                process_cqe(pop_cqe(&mut self.cq, &self.pipe)?, &mut pending);
+                yield_now().await;
             };
 
             prepare(&chunk, &mut buf);
@@ -239,7 +240,7 @@ impl DiskRing {
                         if !notified {
                             notify_on_tail(&mut notified, &mut self.sq);
                         }
-                        process_cqe(pop_cqe(&mut self.cq, &self.pipe)?, &mut pending);
+                        yield_now().await
                     }
                     Err(RingPushError::Broken(_)) => return Err(Error::new(EIO)),
                 }
@@ -254,7 +255,11 @@ impl DiskRing {
         }
 
         while !pending.is_empty() {
-            process_cqe(pop_cqe(&mut self.cq, &self.pipe)?, &mut pending);
+            match self.cq.try_pop() {
+                Ok(cqe) => process_cqe(cqe, &mut pending),
+                Err(RingPopError::Empty) => yield_now().await,
+                Err(_) => return Err(Error::new(EIO)),
+            }
         }
 
         Ok(total_processed)
@@ -279,6 +284,7 @@ fn pop_cqe(cq: &mut BlockingConsumer<DiskOpCqe>, pipe: &Pipe) -> Result<DiskOpCq
     }
 }
 
+#[async_trait::async_trait(?Send)]
 impl Disk for DiskRing {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         self.disk_op(

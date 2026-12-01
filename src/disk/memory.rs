@@ -15,6 +15,7 @@ impl DiskMemory {
     }
 }
 
+#[async_trait::async_trait(?Send)]
 impl Disk for DiskMemory {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         let offset = (block * BLOCK_SIZE) as usize;

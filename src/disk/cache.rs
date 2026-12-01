@@ -41,6 +41,7 @@ impl<T: Disk> DiskCache<T> {
     }
 }
 
+#[async_trait::async_trait(?Send)]
 impl<T: Disk> Disk for DiskCache<T> {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         // println!("Cache read at {}", block);

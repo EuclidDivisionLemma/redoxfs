@@ -25,7 +25,7 @@ pub mod ring;
 mod sparse;
 
 /// A disk
-#[trait_variant::make(Send)]
+#[async_trait::async_trait(?Send)]
 pub trait Disk {
     /// Read blocks from disk
     ///
@@ -44,13 +44,11 @@ pub trait Disk {
     /// # Safety
     /// Unsafe to discourage use, use filesystem wrappers instead
     async unsafe fn write_at_batched(&mut self, batch: &[(u64, &[u8])]) -> Result<usize> {
-        async move {
-            let mut written = 0;
-            for (block, buf) in batch {
-                written += unsafe { self.write_at(*block, buf).await? };
-            }
-            Ok(written)
+        let mut written = 0;
+        for (block, buf) in batch {
+            written += unsafe { self.write_at(*block, buf).await? };
         }
+        Ok(written)
     }
 
     /// Get size of disk in bytes
@@ -63,6 +61,7 @@ pub enum DynDisk {
     DiskRing(self::ring::DiskRing),
 }
 
+#[async_trait::async_trait(?Send)]
 impl Disk for DynDisk {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         match self {
