@@ -14,9 +14,9 @@ use redox_path::RedoxReference;
 use redox_path::RedoxScheme;
 use redox_path::RedoxStr;
 use redox_scheme::scheme::SchemeAsync;
-use redox_scheme::{CallerCtx, OpenResult, SendFdRequest, Socket, scheme::SchemeSync};
+use redox_scheme::{CallerCtx, OpenResult, SendFdRequest, scheme::SchemeSync};
+use runtime::Sharded;
 use smallvec::SmallVec;
-use syscall::FobtainFdFlags;
 use syscall::MunmapFlags;
 use syscall::data::{Stat, StatVfs, StdFsCallMeta, TimeSpec};
 use syscall::dirent::DirentBuf;
@@ -32,12 +32,14 @@ use syscall::schemev2::NewFdFlags;
 
 use redox_path::RedoxPath;
 
+use crate::mount::redox::SchemeRequestQueue;
+use crate::mount::redox::SchemeResponseQueue;
 use crate::mount::redox::resource::OpaqueResource;
 use crate::{BLOCK_SIZE, Disk, FileSystem, Node, Transaction, TreeData, TreePtr};
 
 use super::resource::{DirResource, Entry, FileMmapInfo, FileResource, Resource};
 
-enum Handle<D: Disk> {
+enum Handle<D: Disk + Send + 'static> {
     ResourceDir((RefCell<Option<DirResource>>, PhantomData<D>)),
     ResourceFile((RefCell<Option<FileResource>>, PhantomData<D>)),
     ResourceExternal((String, PhantomData<D>)),
@@ -61,7 +63,7 @@ where
     }
 }
 
-impl<D: Disk> Handle<D> {
+impl<D: Disk + Send + 'static> Handle<D> {
     pub async fn with_resource<T>(
         &self,
         mut f: impl AsyncFnMut(&OpaqueResource) -> T,
@@ -132,11 +134,10 @@ impl<D: Disk> Handle<D> {
     }
 }
 
-pub struct FileScheme<'sock, D: Disk> {
+pub struct FileScheme<'sock, D: Disk + Send + 'static> {
     scheme_name: RedoxScheme<'sock>,
     mounted_path: String,
-    pub(crate) fs: FileSystem<D>,
-    socket: &'sock Socket,
+    pub(crate) fs: Sharded<FileSystem<D>>,
     next_id: AtomicUsize,
     handles: BTreeMap<usize, Handle<D>>,
     fmap: super::resource::Fmaps,
@@ -145,21 +146,23 @@ pub struct FileScheme<'sock, D: Disk> {
     other_scheme_fd_map: BTreeMap<u32, Fd>,
 
     proc_creds_capability: Fd,
+    pub request_queue: SchemeRequestQueue,
+    pub response_queue: SchemeResponseQueue,
 }
 
-impl<'sock, D: Disk> FileScheme<'sock, D> {
+impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
     pub fn new(
         scheme_name: String,
         mounted_path: String,
-        fs: FileSystem<D>,
-        socket: &'sock Socket,
+        fs: Sharded<FileSystem<D>>,
+        request_queue: SchemeRequestQueue,
+        response_queue: SchemeResponseQueue,
     ) -> Result<FileScheme<'sock, D>> {
         Ok(FileScheme {
             scheme_name: RedoxScheme::new(scheme_name)
                 .expect("scheme name for FileScheme is not valid"),
             mounted_path,
             fs,
-            socket,
             next_id: AtomicUsize::new(1),
             handles: BTreeMap::new(),
             fmap: BTreeMap::new(),
@@ -171,7 +174,28 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                     0,
                 )?
             },
+            request_queue,
+            response_queue,
         })
+    }
+
+    pub fn new_additional(
+        &self,
+        fs: Sharded<FileSystem<D>>,
+        queues: (SchemeRequestQueue, SchemeResponseQueue),
+    ) -> Self {
+        Self {
+            scheme_name: self.scheme_name.clone(),
+            mounted_path: self.mounted_path.clone(),
+            fs,
+            proc_creds_capability: Fd::new(self.proc_creds_capability.raw()),
+            next_id: Default::default(),
+            handles: Default::default(),
+            fmap: Default::default(),
+            other_scheme_fd_map: Default::default(),
+            request_queue: queues.0,
+            response_queue: queues.1,
+        }
     }
 
     /// Resolve a symbolic link of given `node`. `full_path` must be non-canonicalized path from root node.
@@ -1009,7 +1033,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
 }
 
 /// Join two paths and canonicalize it
-pub fn resolve_path<'a, 'b, D: Disk>(
+pub fn resolve_path<'a, 'b, D: Disk + Send + 'static>(
     dir: &OpaqueResource,
     path: RedoxReference<'b>,
 ) -> Result<RedoxReference<'b>> {
@@ -1018,7 +1042,7 @@ pub fn resolve_path<'a, 'b, D: Disk>(
         .canonical())
 }
 
-impl<'sock, D: Disk> SchemeAsync for FileScheme<'sock, D> {
+impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
     fn scheme_root(&mut self) -> Result<usize> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.handles.insert(id, Handle::SchemeRoot);
@@ -1463,7 +1487,7 @@ impl<'sock, D: Disk> SchemeAsync for FileScheme<'sock, D> {
     }
 }
 
-impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
+impl<'sock, D: Disk + Send + 'static> SchemeSync for FileScheme<'sock, D> {
     fn on_close(&mut self, id: usize) {
         // println!("Close {}", id);
 
@@ -1501,93 +1525,94 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         let _ = block_on(future);
     }
 
-    fn on_sendfd(&mut self, sendfd_request: &SendFdRequest) -> Result<usize> {
-        let ctx = sendfd_request.caller();
-        let uid = ctx.uid;
-        let gid = ctx.gid;
+    fn on_sendfd(&mut self, _sendfd_request: &SendFdRequest) -> Result<usize> {
+        // let ctx = sendfd_request.caller();
+        // let uid = ctx.uid;
+        // let gid = ctx.gid;
 
-        let future = self
-            .handles
-            .get(&sendfd_request.id())
-            .ok_or(Error::new(EBADF))?
-            .with_resource(async |parent_resource| {
-                let mut other_scheme_fd = usize::MAX;
-                if let Err(e) = sendfd_request.obtain_fd(
-                    &self.socket,
-                    FobtainFdFlags::empty(),
-                    std::slice::from_mut(&mut other_scheme_fd),
-                ) {
-                    return Err(e);
-                }
-                let other_scheme_fd = Fd::new(other_scheme_fd);
+        // let future = self
+        //     .handles
+        //     .get(&sendfd_request.id())
+        //     .ok_or(Error::new(EBADF))?
+        //     .with_resource(async |parent_resource| {
+        //         let mut other_scheme_fd = usize::MAX;
+        //         if let Err(e) = sendfd_request.obtain_fd(
+        //             &self.socket,
+        //             FobtainFdFlags::empty(),
+        //             std::slice::from_mut(&mut other_scheme_fd),
+        //         ) {
+        //             return Err(e);
+        //         }
+        //         let other_scheme_fd = Fd::new(other_scheme_fd);
 
-                let parent_resource_ptr =
-                    <OpaqueResource as Resource<D>>::node_ptr(parent_resource);
+        //         let parent_resource_ptr =
+        //             <OpaqueResource as Resource<D>>::node_ptr(parent_resource);
 
-                let parent_node = self
-                    .fs
-                    .tx(async |tx| tx.read_tree(parent_resource_ptr).await)
-                    .await?;
-                if !parent_node.data().is_dir() {
-                    return Err(Error::new(ENOTDIR));
-                }
-                if !parent_node.data().permission(uid, gid, Node::MODE_WRITE) {
-                    return Err(Error::new(EACCES));
-                }
+        //         let parent_node = self
+        //             .fs
+        //             .tx(async |tx| tx.read_tree(parent_resource_ptr).await)
+        //             .await?;
+        //         if !parent_node.data().is_dir() {
+        //             return Err(Error::new(ENOTDIR));
+        //         }
+        //         if !parent_node.data().permission(uid, gid, Node::MODE_WRITE) {
+        //             return Err(Error::new(EACCES));
+        //         }
 
-                let mut url_buf = [0u8; redox_path::PATH_MAX];
-                let url_len = other_scheme_fd.fpath(&mut url_buf)?;
-                let redox_path =
-                    RedoxPath::from_absolute_buf(&url_buf, url_len).ok_or(Error::new(EINVAL))?;
-                let (_, path) = redox_path.as_parts().ok_or(Error::new(EINVAL))?;
-                let (_, Some(last_part)) = path.dirname_split() else {
-                    return Err(Error::new(EINVAL));
-                };
+        //         let mut url_buf = [0u8; redox_path::PATH_MAX];
+        //         let url_len = other_scheme_fd.fpath(&mut url_buf)?;
+        //         let redox_path =
+        //             RedoxPath::from_absolute_buf(&url_buf, url_len).ok_or(Error::new(EINVAL))?;
+        //         let (_, path) = redox_path.as_parts().ok_or(Error::new(EINVAL))?;
+        //         let (_, Some(last_part)) = path.dirname_split() else {
+        //             return Err(Error::new(EINVAL));
+        //         };
 
-                let node_id = {
-                    let stat = other_scheme_fd.stat()?;
-                    let mode_type = stat.st_mode as u16 & Node::MODE_TYPE;
+        //         let node_id = {
+        //             let stat = other_scheme_fd.stat()?;
+        //             let mode_type = stat.st_mode as u16 & Node::MODE_TYPE;
 
-                    let flags = 0o777;
-                    let node_ptr = self
-                        .fs
-                        .tx(async |tx| {
-                            if tx
-                                .find_node(parent_resource_ptr, last_part.as_ref())
-                                .await
-                                .is_ok()
-                            {
-                                // If the file already exists, we cannot create it again
-                                return Err(Error::new(EEXIST));
-                            }
+        //             let flags = 0o777;
+        //             let node_ptr = self
+        //                 .fs
+        //                 .tx(async |tx| {
+        //                     if tx
+        //                         .find_node(parent_resource_ptr, last_part.as_ref())
+        //                         .await
+        //                         .is_ok()
+        //                     {
+        //                         // If the file already exists, we cannot create it again
+        //                         return Err(Error::new(EEXIST));
+        //                     }
 
-                            let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                            let mut node = tx
-                                .create_node(
-                                    parent_resource_ptr,
-                                    last_part.as_ref(),
-                                    mode_type | (flags as u16 & Node::MODE_PERM),
-                                    ctime.as_secs(),
-                                    ctime.subsec_nanos(),
-                                )
-                                .await?;
-                            let node_ptr = node.ptr();
-                            if node.data().uid() != uid || node.data().gid() != gid {
-                                node.data_mut().set_uid(uid);
-                                node.data_mut().set_gid(gid);
-                                tx.sync_tree(node).await?;
-                            }
-                            Ok(node_ptr)
-                        })
-                        .await?;
+        //                     let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        //                     let mut node = tx
+        //                         .create_node(
+        //                             parent_resource_ptr,
+        //                             last_part.as_ref(),
+        //                             mode_type | (flags as u16 & Node::MODE_PERM),
+        //                             ctime.as_secs(),
+        //                             ctime.subsec_nanos(),
+        //                         )
+        //                         .await?;
+        //                     let node_ptr = node.ptr();
+        //                     if node.data().uid() != uid || node.data().gid() != gid {
+        //                         node.data_mut().set_uid(uid);
+        //                         node.data_mut().set_gid(gid);
+        //                         tx.sync_tree(node).await?;
+        //                     }
+        //                     Ok(node_ptr)
+        //                 })
+        //                 .await?;
 
-                    node_ptr.id()
-                };
+        //             node_ptr.id()
+        //         };
 
-                self.other_scheme_fd_map.insert(node_id, other_scheme_fd);
-                Ok(0)
-            });
-        block_on(future).flatten().map(|e| e as usize)
+        //         self.other_scheme_fd_map.insert(node_id, other_scheme_fd);
+        //         Ok(0)
+        //     });
+        // block_on(future).flatten().map(|e| e as usize)
+        todo!()
     }
 }
 

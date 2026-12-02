@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
@@ -33,7 +34,7 @@ fn main() {
         .read(true)
         .write(false)
         .open(&disk_path_old)
-        .map(DiskFile::from)
+        .map(|e| DiskFile::from_file(e, Path::new(&disk_path_old)))
     {
         Ok(disk) => disk,
         Err(err) => {
@@ -56,7 +57,7 @@ fn main() {
         }
     };
 
-    let disk = match DiskFile::open(&disk_path) {
+    let disk = match DiskFile::open(Path::new(&disk_path)) {
         Ok(disk) => disk,
         Err(err) => {
             println!(
@@ -141,7 +142,7 @@ fn main() {
     let free = fs.allocator().free() * redoxfs::BLOCK_SIZE;
     let used = size - free;
     println!("redoxfs-clone: created filesystem on {}", disk_path,);
-    println!("\treserved: {} blocks", fs.block);
+    println!("\treserved: {} blocks", fs.reserved_blocks());
     println!("\tuuid: {}", uuid.hyphenated());
     println!("\tsize: {} MB", size / 1000 / 1000);
     println!("\tused: {} MB", used / 1000 / 1000);

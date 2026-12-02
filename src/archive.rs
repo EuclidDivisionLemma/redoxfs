@@ -150,5 +150,5 @@ pub async fn archive<D: Disk, P: AsRef<Path>>(
         .await
         .map_err(syscall_err)?;
 
-    Ok((fs.block + end_block) * BLOCK_SIZE)
+    Ok((fs.reserved_blocks() + end_block) * BLOCK_SIZE)
 }

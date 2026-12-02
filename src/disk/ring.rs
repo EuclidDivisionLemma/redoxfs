@@ -1,6 +1,6 @@
 use core::unimplemented;
 use std::collections::HashMap;
-use std::os::fd::IntoRawFd;
+use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
 
 use futures_lite::future::yield_now;
@@ -63,16 +63,15 @@ pub struct DiskRing {
     #[allow(unused, reason = "closed on drop")]
     ring_fd: Fd,
     pipe: Pipe,
+    disk_file: DiskFile,
 }
-
-unsafe impl Send for DiskRing {}
 
 impl DiskRing {
     pub fn from_fd(ring_fd: Fd, df: DiskFile, disk_size: u64) -> Result<Self> {
         use libredox::call::{MmapArgs, mmap};
         use redox_rings::op::{RingCallVerb, RingSetupFlags, RingSetupParams};
 
-        let disk_fd = Fd::new(df.file.into_raw_fd() as usize);
+        let disk_fd = Fd::new(df.file.as_raw_fd() as usize);
         let sector_size =
             u64::try_from(disk_fd.stat()?.st_blksize).map_err(|_| Error::new(syscall::EINVAL))?;
 
@@ -166,6 +165,7 @@ impl DiskRing {
             sectors_per_block,
             disk_size,
             pipe: Pipe(pipe),
+            disk_file: df,
         })
     }
 
@@ -323,5 +323,14 @@ impl Drop for DiskRing {
         unsafe {
             let _ = libredox::call::munmap(self.shm_base.cast(), POOL_SIZE as usize);
         }
+    }
+}
+
+impl Clone for DiskRing {
+    fn clone(&self) -> Self {
+        let ring_fd =
+            libredox::call::dup(self.ring_fd.raw(), b"uring").expect("Failed to clone disk ring");
+        DiskRing::from_fd(Fd::new(ring_fd), self.disk_file.clone(), self.disk_size)
+            .expect("failed to create disk ring")
     }
 }

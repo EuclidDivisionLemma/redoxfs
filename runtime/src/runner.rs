@@ -1,78 +1,68 @@
-use core::alloc;
-use std::{
-    ops::{Add, AddAssign},
-    sync::{Arc, atomic::AtomicUsize},
+use std::sync::Arc;
+
+use concurrent_queue::ConcurrentQueue;
+
+use crate::{
+    ShardResponseQueue,
+    hw::{Bitset, HwInfo},
+    sched_setaffinity,
 };
 
-use async_task::{Runnable, Task};
-use concurrent_queue::ConcurrentQueue;
-#[cfg(target_os = "redox")]
-use syscall::CpuSet;
-use syscall::Result;
-
-use crate::hw::{self, Bitset, HwInfo};
-
 pub struct LocalRuntime<T> {
-    receiver: Receiver<Runnable>,
-    local_data: Option<T>,
-}
-
-impl<T> LocalRuntime<T> {
-    fn run(&self) {
-        loop {
-            if self.receiver.closed() && self.receiver.empty() {
-                break;
-            }
-
-            let runnable = self.receiver.recv();
-            runnable.run();
-        }
-    }
+    pub shard_responses: ShardResponseQueue,
+    pub local_data: T,
 }
 
 pub struct ThreadPool {
-    num_cpus: usize,
     cpuset: Bitset,
-    threads: Vec<(usize, std::thread::JoinHandle<()>)>, // (cpuid, join handle)
-    queue: Sender<Runnable>,
+    threads: Vec<(usize, usize, Option<std::thread::JoinHandle<()>>)>, // (thread_id, cpuid, join handle)
 }
 
 impl ThreadPool {
-    pub fn optionally_progenate<T: 'static>(&mut self, f: fn(LocalRuntime<T>)) {
-        if self.threads.len() <= self.queue.0.len() || self.threads.len() + 1 > self.num_cpus {
-            return;
+    pub fn spawn_on_each<T: Send + 'static>(
+        &mut self,
+        f: fn(LocalRuntime<T>, usize),
+        shards: &mut Vec<Option<T>>,
+        shard_responses: &mut Vec<ShardResponseQueue>,
+        thread_id: &mut usize,
+    ) {
+        let current = *thread_id;
+        *thread_id += 1;
+        let num_cpus = self.cpuset.entries().count();
+        for cpu_id in self.cpuset.entries() {
+            let queue = shard_responses[current].clone();
+            let shard = shards[current].take().unwrap();
+            self.threads.push((
+                current,
+                cpu_id,
+                Some(std::thread::spawn(move || {
+                    let mut bitset = Bitset::empty(num_cpus);
+                    bitset.set(cpu_id);
+                    sched_setaffinity(&bitset).unwrap();
+                    f(
+                        LocalRuntime {
+                            shard_responses: queue,
+                            local_data: shard,
+                        },
+                        current,
+                    )
+                })),
+            ));
         }
-
-        let Some(cpu_id) = self.cpuset.entries().last() else {
-            return;
-        };
-
-        self.cpuset.clear(cpu_id);
-        let receiver = Receiver(self.queue.0.clone());
-
-        self.threads.push((
-            cpu_id,
-            std::thread::spawn(move || {
-                f.call_once((LocalRuntime {
-                    receiver,
-                    local_data: Option::<T>::None,
-                },));
-            }),
-        ));
     }
 }
 
-pub struct Runtime<T: 'static> {
+pub struct Runtime<T> {
     hw_info: HwInfo,
     thread_pool: Vec<(usize, ThreadPool)>, // (numa node id, threadpool)
-    next: usize,
-    entry: fn(LocalRuntime<T>),
+    shards: Vec<Option<T>>,
+    shard_queues: Vec<ShardResponseQueue>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Sender<T>(Arc<ConcurrentQueue<T>>);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Receiver<T>(Arc<ConcurrentQueue<T>>);
 
 impl<T> Sender<T> {
@@ -111,9 +101,8 @@ impl<T> Receiver<T> {
     }
 }
 
-impl<T> Runtime<T> {
-    pub fn new(f: fn(LocalRuntime<T>)) -> Self {
-        let hw_info = hw::init();
+impl<T: Send + 'static> Runtime<T> {
+    pub fn new(shard_queues: Vec<ShardResponseQueue>, hw_info: HwInfo) -> Self {
         let mut thread_pool = Vec::new();
 
         for node_id in hw_info.nodeset().entries() {
@@ -129,10 +118,8 @@ impl<T> Runtime<T> {
             thread_pool.push((
                 node_id,
                 ThreadPool {
-                    num_cpus,
                     cpuset,
                     threads: Vec::new(),
-                    queue: Sender(Arc::new(ConcurrentQueue::unbounded())),
                 },
             ));
         }
@@ -140,27 +127,34 @@ impl<T> Runtime<T> {
         Runtime {
             hw_info,
             thread_pool,
-            next: 0,
-            entry: f,
+            shards: Vec::new(),
+            shard_queues,
         }
     }
 
-    pub fn spawn<S: Send + 'static>(
-        &mut self,
-        f: impl Future<Output = S> + Send + 'static,
-    ) -> Task<S> {
-        self.next = self.next.wrapping_add(1);
-        let current_len = self.thread_pool.len();
-        let threadpool = &mut self.thread_pool[self.next % current_len].1;
-        threadpool.optionally_progenate(self.entry.clone());
-        let sender = Sender(threadpool.queue.0.clone());
-
-        let (runnable, task) = async_task::spawn(f, move |r| sender.send(r));
-        runnable.run();
-        task
+    pub fn set_shards(&mut self, shards: Vec<T>) {
+        self.shards = shards.into_iter().map(|e| Some(e)).collect();
     }
 
-    pub fn block_on<S>(&self, f: impl Future<Output = S> + Send + 'static) -> S {
-        pollster::block_on(f)
+    /// Starts worker threads and pins each of them to a single CPU. The thread then starts with the
+    /// passed function.
+    pub fn start_threads(&mut self, f: fn(LocalRuntime<T>, usize)) {
+        let mut thread_id = 0;
+        self.thread_pool.iter_mut().for_each(|(_, thread_pool)| {
+            thread_pool.spawn_on_each(f, &mut self.shards, &mut self.shard_queues, &mut thread_id);
+        });
+    }
+
+    pub fn hw_info(&self) -> &HwInfo {
+        &self.hw_info
+    }
+
+    pub fn end_threads(&mut self) {
+        self.thread_pool.iter_mut().for_each(|(_, e)| {
+            e.threads.iter_mut().for_each(|(_, _, e)| {
+                let jh = e.take().unwrap();
+                jh.join().unwrap()
+            })
+        });
     }
 }

@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use syscall::error::{EIO, Error, Result};
 
@@ -10,7 +10,21 @@ use crate::disk::Disk;
 
 /// Used on Linux unconditionally. Used on RedoxOS when the disk doesn't support uring.
 pub struct DiskFile {
+    path: PathBuf,
     pub file: File,
+}
+
+impl Clone for DiskFile {
+    fn clone(&self) -> Self {
+        Self {
+            file: std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path)
+                .expect("Failed to clone DiskFile"),
+            path: self.path.clone(),
+        }
+    }
 }
 
 trait ResultExt {
@@ -43,16 +57,19 @@ impl<T> ResultExt for std::io::Result<T> {
 }
 
 impl DiskFile {
-    pub fn open(path: impl AsRef<Path>) -> Result<DiskFile> {
+    pub fn open(path: &Path) -> Result<DiskFile> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .or_eio()?;
-        Ok(DiskFile { file })
+        Ok(DiskFile {
+            file,
+            path: path.to_path_buf(),
+        })
     }
 
-    pub fn create(path: impl AsRef<Path>, size: u64) -> Result<DiskFile> {
+    pub fn create(path: &Path, size: u64) -> Result<DiskFile> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -60,7 +77,17 @@ impl DiskFile {
             .open(path)
             .or_eio()?;
         file.set_len(size).or_eio()?;
-        Ok(DiskFile { file })
+        Ok(DiskFile {
+            file,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn from_file(file: File, path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            file,
+        }
     }
 }
 
@@ -76,11 +103,5 @@ impl Disk for DiskFile {
 
     fn size(&mut self) -> Result<u64> {
         self.file.seek(SeekFrom::End(0)).or_eio()
-    }
-}
-
-impl From<File> for DiskFile {
-    fn from(file: File) -> Self {
-        Self { file }
     }
 }

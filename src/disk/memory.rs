@@ -3,6 +3,7 @@ use syscall::error::{EIO, Error, Result};
 use crate::BLOCK_SIZE;
 use crate::disk::Disk;
 
+#[derive(Clone)]
 pub struct DiskMemory {
     data: Vec<u8>,
 }

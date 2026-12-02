@@ -437,6 +437,8 @@ pub struct FileMmapInfo {
     pub version: u64,
 }
 
+unsafe impl Send for FileMmapInfo {}
+
 impl FileMmapInfo {
     pub fn new() -> Self {
         Self {

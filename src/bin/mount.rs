@@ -4,6 +4,10 @@ use std::io::{self, Read, Write};
 #[cfg(target_os = "redox")]
 use std::os::fd::AsRawFd;
 use std::os::unix::io::{FromRawFd, RawFd};
+#[cfg(target_os = "redox")]
+use std::path::Path;
+#[cfg(not(target_os = "redox"))]
+use std::path::Path;
 use std::process;
 
 #[cfg(target_os = "redox")]
@@ -166,7 +170,7 @@ fn filesystem_by_path(
         };
 
         #[cfg(target_os = "redox")]
-        let disk = match DiskFile::open(path) {
+        let disk = match DiskFile::open(Path::new(path)) {
             Ok(mut df) => {
                 use redoxfs::Disk;
 
@@ -193,7 +197,7 @@ fn filesystem_by_path(
             }
         };
         #[cfg(not(target_os = "redox"))]
-        let disk = match DiskFile::open(path) {
+        let disk = match DiskFile::open(Path::new(path)) {
             Ok(disk) => DynDisk::DiskFile(disk),
             Err(err) => {
                 if log_errors {

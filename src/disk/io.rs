@@ -16,10 +16,11 @@ macro_rules! try_disk {
     };
 }
 
-pub struct DiskIo<T>(pub T);
+#[derive(Clone)]
+pub struct DiskIo<T: Clone>(pub T);
 
 #[async_trait::async_trait(?Send)]
-impl<T: Read + Write + Seek + Send> Disk for DiskIo<T> {
+impl<T: Read + Write + Seek + Send + Clone> Disk for DiskIo<T> {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         try_disk!(self.0.seek(SeekFrom::Start(block * BLOCK_SIZE)));
         let count = try_disk!(self.0.read(buffer));

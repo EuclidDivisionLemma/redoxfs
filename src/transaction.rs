@@ -274,7 +274,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         let mut expected_written = 0;
         for (addr, raw) in self.write_cache.iter_mut() {
             self.fs.encrypt(raw, *addr);
-            batch.push((self.fs.block + addr.index(), raw.as_slice()));
+            batch.push((self.fs.reserved_blocks() + addr.index(), raw.as_slice()));
             expected_written += raw.len();
         }
 
@@ -309,7 +309,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         let count = unsafe {
             self.fs
                 .disk
-                .write_at(self.fs.block + gen_block, &self.header)
+                .write_at(self.fs.reserved_blocks() + gen_block, &self.header)
                 .await?
         };
         if count != mem::size_of_val(&self.header) {
@@ -348,7 +348,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             let count = unsafe {
                 self.fs
                     .disk
-                    .read_at(self.fs.block + ptr.addr().index(), &mut data)
+                    .read_at(self.fs.reserved_blocks() + ptr.addr().index(), &mut data)
                     .await?
             };
             if count != data.len() {

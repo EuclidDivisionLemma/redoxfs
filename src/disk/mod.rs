@@ -26,7 +26,7 @@ mod sparse;
 
 /// A disk
 #[async_trait::async_trait(?Send)]
-pub trait Disk {
+pub trait Disk: Clone {
     /// Read blocks from disk
     ///
     /// # Safety
@@ -55,11 +55,14 @@ pub trait Disk {
     fn size(&mut self) -> Result<u64>;
 }
 
+#[derive(Clone)]
 pub enum DynDisk {
     DiskFile(self::file::DiskFile),
     #[cfg(target_os = "redox")]
     DiskRing(self::ring::DiskRing),
 }
+
+unsafe impl Send for DynDisk {}
 
 #[async_trait::async_trait(?Send)]
 impl Disk for DynDisk {

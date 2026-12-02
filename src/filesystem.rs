@@ -3,6 +3,7 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     vec,
 };
+use runtime::Shard;
 use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::{Xts128, get_tweak_default};
 
@@ -22,7 +23,7 @@ pub struct FileSystem<D: Disk> {
     //TODO: make private
     pub disk: D,
     //TODO: make private
-    pub block: u64,
+    block: u64,
     //TODO: make private
     pub header: Header,
     pub(crate) allocator: Allocator,
@@ -335,6 +336,68 @@ impl<D: Disk> FileSystem<D> {
         } else {
             // Do nothing if encryption is disabled
             false
+        }
+    }
+
+    pub fn reserved_blocks(&self) -> u64 {
+        self.block
+    }
+}
+
+pub struct ShardedFileSystemIter<D: Disk> {
+    current: u64,
+    fs: FileSystem<D>,
+    num_shards: u64,
+}
+
+impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
+    type Item = FileSystem<D>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.current == self.num_shards {
+            return None;
+        }
+
+        let current = self.current;
+        self.current += 1;
+        let num_blocks = self.fs.disk.size().unwrap() / BLOCK_SIZE;
+        let num_blocks_per_thread = num_blocks.div_ceil(self.num_shards);
+        let this_shard_blocks = (current * num_blocks_per_thread..num_blocks)
+            .step_by((current * num_blocks_per_thread) as usize);
+        let mut allocator = Allocator::default();
+        this_shard_blocks
+            .map(|e| unsafe {
+                BlockAddr::new(
+                    e,
+                    BlockMeta {
+                        level: BlockLevel::default(),
+                        decomp_level: None,
+                    },
+                )
+            })
+            .for_each(|e| {
+                if let Some(e) = unsafe { self.fs.allocator_mut().allocate_exact(e) } {
+                    allocator.deallocate(e);
+                }
+            });
+        Some(FileSystem::<D> {
+            disk: self.fs.disk.clone(),
+            block: self.fs.block,
+            header: self.fs.header,
+            allocator,
+            cipher_opt: None,
+            compress_cache: Vec::new(),
+            node_usages: BTreeMap::new(),
+        })
+    }
+}
+
+impl<D: Disk + Send> Shard for FileSystem<D> {
+    fn shards(self, num_shards: u64) -> impl Iterator<Item = Self> {
+        ShardedFileSystemIter {
+            current: 0,
+            fs: self,
+            num_shards,
         }
     }
 }

@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
@@ -28,7 +29,7 @@ fn main() {
 
     let bootloader_path_opt = args.next();
 
-    let disk = match DiskFile::open(&disk_path) {
+    let disk = match DiskFile::open(Path::new(&disk_path)) {
         Ok(disk) => disk,
         Err(err) => {
             println!("redoxfs-ar: failed to open image {}: {}", disk_path, err);
@@ -88,7 +89,7 @@ fn main() {
             println!(
                 "redoxfs-ar: created filesystem on {}, reserved {} blocks, size {} MB, uuid {}",
                 disk_path,
-                fs.block,
+                fs.reserved_blocks(),
                 fs.header.size() / 1000 / 1000,
                 uuid.hyphenated()
             );

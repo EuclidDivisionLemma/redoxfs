@@ -1,4 +1,4 @@
-use std::{env, process};
+use std::{env, path::Path, process};
 
 use humansize::{BINARY, DECIMAL, format_size};
 use redoxfs::{BlockAddr, BlockMeta, Disk, DiskFile, FileSystem};
@@ -42,7 +42,7 @@ async fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(),
     } else {
         old_size
     };
-    let max_size = disk_size - (fs.block * redoxfs::BLOCK_SIZE);
+    let max_size = disk_size - (fs.reserved_blocks() * redoxfs::BLOCK_SIZE);
 
     let new_size = match size_arg.to_lowercase().as_str() {
         "min" | "minimum" => min_size,
@@ -151,7 +151,7 @@ fn main() {
 
     let size_arg = args.next().unwrap_or_default();
 
-    let disk = match DiskFile::open(&disk_path) {
+    let disk = match DiskFile::open(Path::new(&disk_path)) {
         Ok(disk) => disk,
         Err(err) => {
             eprintln!(

@@ -1,10 +1,9 @@
-use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use syscall::error::{EIO, Error, Result};
 
-use crate::BLOCK_SIZE;
 use crate::disk::Disk;
+use crate::{BLOCK_SIZE, DiskFile};
 
 macro_rules! try_disk {
     ($expr:expr) => {
@@ -18,20 +17,15 @@ macro_rules! try_disk {
     };
 }
 
+#[derive(Clone)]
 pub struct DiskSparse {
-    pub file: File,
+    pub file: DiskFile,
     pub max_size: u64,
 }
 
 impl DiskSparse {
-    pub fn create<P: AsRef<Path>>(path: P, max_size: u64) -> Result<DiskSparse> {
-        let file = try_disk!(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .open(path)
-        );
+    pub fn create(path: &Path, max_size: u64) -> Result<DiskSparse> {
+        let file = DiskFile::create(path, max_size)?;
         Ok(DiskSparse { file, max_size })
     }
 }
@@ -39,14 +33,14 @@ impl DiskSparse {
 #[async_trait::async_trait(?Send)]
 impl Disk for DiskSparse {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
-        try_disk!(self.file.seek(SeekFrom::Start(block * BLOCK_SIZE)));
-        let count = try_disk!(self.file.read(buffer));
+        try_disk!(self.file.file.seek(SeekFrom::Start(block * BLOCK_SIZE)));
+        let count = try_disk!(self.file.file.read(buffer));
         Ok(count)
     }
 
     async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
-        try_disk!(self.file.seek(SeekFrom::Start(block * BLOCK_SIZE)));
-        let count = try_disk!(self.file.write(buffer));
+        try_disk!(self.file.file.seek(SeekFrom::Start(block * BLOCK_SIZE)));
+        let count = try_disk!(self.file.file.write(buffer));
         Ok(count)
     }
 

@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::path::Path;
 use std::{env, fs, io, process, time};
 
 use redoxfs::{DiskFile, FileSystem};
@@ -36,7 +37,7 @@ fn main() {
         usage();
     };
 
-    let disk = match DiskFile::open(&disk_path) {
+    let disk = match DiskFile::open(Path::new(&disk_path)) {
         Ok(disk) => disk,
         Err(err) => {
             eprintln!("redoxfs-mkfs: failed to open image {}: {}", disk_path, err);
@@ -102,7 +103,7 @@ fn main() {
             eprintln!(
                 "redoxfs-mkfs: created filesystem on {}, reserved {} blocks, size {} MB, uuid {}",
                 disk_path,
-                filesystem.block,
+                filesystem.reserved_blocks(),
                 filesystem.header.size() / 1000 / 1000,
                 uuid.hyphenated()
             );

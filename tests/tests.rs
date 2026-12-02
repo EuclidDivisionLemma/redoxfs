@@ -20,7 +20,7 @@ where
     let disk_path = format!("image{}.bin", IMAGE_SEQ.fetch_add(1, Relaxed));
 
     {
-        let disk = DiskSparse::create(dbg!(&disk_path), 1024 * 1024 * 1024).unwrap();
+        let disk = DiskSparse::create(dbg!(Path::new(&disk_path)), 1024 * 1024 * 1024).unwrap();
         let ctime = dbg!(time::SystemTime::now().duration_since(time::UNIX_EPOCH)).unwrap();
         FileSystem::create(disk, None, ctime.as_secs(), ctime.subsec_nanos())
             .await

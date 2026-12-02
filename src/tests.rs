@@ -5,9 +5,9 @@ use crate::{
     transaction::{FsCtx, level_data, level_data_mut},
 };
 use core::panic;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 use std::{fs, time};
+use std::{path::Path, sync::atomic::AtomicUsize};
 
 static IMAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -19,7 +19,8 @@ where
     let disk_path = format!("image{}.bin", IMAGE_SEQ.fetch_add(1, Relaxed));
 
     let res = {
-        let disk = DiskSparse::create(dbg!(&disk_path), 1024 * 1024 * 1024).unwrap();
+        let disk =
+            DiskSparse::create(dbg!(Path::new(disk_path.as_str())), 1024 * 1024 * 1024).unwrap();
 
         let ctime = dbg!(time::SystemTime::now().duration_since(time::UNIX_EPOCH)).unwrap();
         let fs = FileSystem::create(disk, None, ctime.as_secs(), ctime.subsec_nanos())

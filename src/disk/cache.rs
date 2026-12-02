@@ -11,7 +11,8 @@ fn copy_memory(src: &[u8], dest: &mut [u8]) -> usize {
     len
 }
 
-pub struct DiskCache<T> {
+#[derive(Clone)]
+pub struct DiskCache<T: Clone> {
     inner: T,
     cache: HashMap<u64, [u8; BLOCK_SIZE as usize]>,
     order: VecDeque<u64>,
