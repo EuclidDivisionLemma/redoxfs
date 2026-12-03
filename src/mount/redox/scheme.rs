@@ -32,8 +32,6 @@ use syscall::schemev2::NewFdFlags;
 
 use redox_path::RedoxPath;
 
-use crate::mount::redox::SchemeRequestQueue;
-use crate::mount::redox::SchemeResponseQueue;
 use crate::mount::redox::resource::OpaqueResource;
 use crate::{BLOCK_SIZE, Disk, FileSystem, Node, Transaction, TreeData, TreePtr};
 
@@ -146,8 +144,6 @@ pub struct FileScheme<'sock, D: Disk + Send + 'static> {
     other_scheme_fd_map: BTreeMap<u32, Fd>,
 
     proc_creds_capability: Fd,
-    pub request_queue: SchemeRequestQueue,
-    pub response_queue: SchemeResponseQueue,
 }
 
 impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
@@ -155,8 +151,6 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
         scheme_name: String,
         mounted_path: String,
         fs: Sharded<FileSystem<D>>,
-        request_queue: SchemeRequestQueue,
-        response_queue: SchemeResponseQueue,
     ) -> Result<FileScheme<'sock, D>> {
         Ok(FileScheme {
             scheme_name: RedoxScheme::new(scheme_name)
@@ -174,16 +168,10 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
                     0,
                 )?
             },
-            request_queue,
-            response_queue,
         })
     }
 
-    pub fn new_additional(
-        &self,
-        fs: Sharded<FileSystem<D>>,
-        queues: (SchemeRequestQueue, SchemeResponseQueue),
-    ) -> Self {
+    pub fn new_additional(&self, fs: Sharded<FileSystem<D>>) -> Self {
         Self {
             scheme_name: self.scheme_name.clone(),
             mounted_path: self.mounted_path.clone(),
@@ -193,8 +181,6 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             handles: Default::default(),
             fmap: Default::default(),
             other_scheme_fd_map: Default::default(),
-            request_queue: queues.0,
-            response_queue: queues.1,
         }
     }
 

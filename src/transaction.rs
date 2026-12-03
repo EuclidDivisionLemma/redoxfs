@@ -308,7 +308,6 @@ impl<'a, D: Disk> Transaction<'a, D> {
         // Write header
         let count = unsafe {
             self.fs
-                .disk
                 .write_at(self.fs.reserved_blocks() + gen_block, &self.header)
                 .await?
         };
@@ -345,18 +344,17 @@ impl<'a, D: Disk> Transaction<'a, D> {
         if let Some(raw) = self.write_cache.get(&ptr.addr()) {
             data.copy_from_slice(raw);
         } else {
-            let count = unsafe {
-                self.fs
-                    .disk
-                    .read_at(self.fs.reserved_blocks() + ptr.addr().index(), &mut data)
-                    .await?
+            unsafe {
+                let result = self
+                    .fs
+                    .read_at(
+                        self.fs.reserved_blocks() + ptr.addr().index(),
+                        size_of::<T>(),
+                    )
+                    .await?;
+                data.copy_from_slice(result.as_slice());
             };
-            if count != data.len() {
-                // Read wrong number of bytes
-                #[cfg(feature = "log")]
-                log::error!("READ_BLOCK: WRONG NUMBER OF BYTES");
-                return Err(Error::new(EIO));
-            }
+
             self.fs.decrypt(&mut data, ptr.addr());
         }
 

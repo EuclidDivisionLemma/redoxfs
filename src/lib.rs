@@ -4,9 +4,12 @@
 // Used often in generating redox_syscall errors
 #![allow(clippy::or_fun_call)]
 #![allow(unexpected_cfgs)]
+// vec_from_fn has been stabilised, but needed until redoxer is updated
+#![feature(vec_from_fn)]
 
 extern crate alloc;
 
+use core::cell::{Cell, OnceCell};
 use core::sync::atomic::AtomicUsize;
 
 // The alloc log grows by 1 block about every 21 generations
@@ -20,6 +23,10 @@ pub const VERSION: u64 = 8;
 pub const DIR_ENTRY_MAX_LENGTH: usize = 252;
 
 pub static IS_UMT: AtomicUsize = AtomicUsize::new(0);
+
+use alloc::sync::Arc;
+use concurrent_queue::ConcurrentQueue;
+use runtime::{ShardRequest, ShardRequestQueue, ShardResponse, ShardResponseQueue};
 
 pub use self::allocator::{ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, ReleaseList};
 #[cfg(feature = "std")]

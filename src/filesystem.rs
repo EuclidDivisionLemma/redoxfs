@@ -1,9 +1,15 @@
+use core::ops::Div;
+
 use aes::Aes128;
 use alloc::{
     collections::{BTreeMap, VecDeque},
     vec,
 };
-use runtime::Shard;
+use runtime::{
+    GLOBAL_SHARD_REQUEST_QUEUE, GLOBAL_SHARD_RESPONSE_QUEUE, PRIVATE_SHARD_RESPONSE_QUEUE, Shard,
+    ShardRequest, ShardRequestKind, ShardResponseKind, THREAD_ID,
+};
+use smol::future::yield_now;
 use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::{Xts128, get_tweak_default};
 
@@ -30,6 +36,7 @@ pub struct FileSystem<D: Disk> {
     pub(crate) cipher_opt: Option<Xts128<Aes128>>,
     pub(crate) compress_cache: Vec<u8>,
     pub node_usages: BTreeMap<u32, u64>,
+    disk_size: u64,
 }
 
 impl<D: Disk> FileSystem<D> {
@@ -89,6 +96,7 @@ impl<D: Disk> FileSystem<D> {
                     None
                 }
             };
+            let size = disk.size().unwrap().div_ceil(BLOCK_SIZE);
 
             let mut fs = FileSystem {
                 disk,
@@ -98,6 +106,7 @@ impl<D: Disk> FileSystem<D> {
                 cipher_opt,
                 compress_cache: compress_cache(),
                 node_usages: BTreeMap::new(),
+                disk_size: size,
             };
 
             unsafe { fs.reset_allocator().await? };
@@ -172,6 +181,7 @@ impl<D: Disk> FileSystem<D> {
             }
             None => None,
         };
+        let size = disk.size().unwrap().div_ceil(BLOCK_SIZE);
 
         let mut fs = FileSystem {
             disk,
@@ -181,6 +191,7 @@ impl<D: Disk> FileSystem<D> {
             cipher_opt,
             compress_cache: compress_cache(),
             node_usages: BTreeMap::new(),
+            disk_size: size,
         };
 
         // Write header generation zero
@@ -342,12 +353,72 @@ impl<D: Disk> FileSystem<D> {
     pub fn reserved_blocks(&self) -> u64 {
         self.block
     }
+
+    pub async unsafe fn read_at(&mut self, block_addr: u64, num_bytes: usize) -> Result<Vec<u8>> {
+        let req = ShardRequest::prepare(
+            THREAD_ID.get(),
+            ShardRequestKind::Read(block_addr, num_bytes),
+        );
+        let id = req.id();
+        GLOBAL_SHARD_REQUEST_QUEUE
+            .push(req)
+            .map_err(|_| ())
+            .unwrap();
+
+        loop {
+            match PRIVATE_SHARD_RESPONSE_QUEUE.with(|e| e.get().unwrap().pop()) {
+                Ok(v) => {
+                    assert!(v.recipient == THREAD_ID.get() && v.id == id);
+                    let ShardResponseKind::Read(v) = v.response else {
+                        unreachable!()
+                    };
+                    return v;
+                }
+                Err(concurrent_queue::PopError::Closed) => unreachable!(),
+                Err(concurrent_queue::PopError::Empty) => {
+                    yield_now().await;
+                    continue;
+                }
+            }
+        }
+    }
+
+    pub async unsafe fn write_at(&mut self, block_addr: u64, buf: &[u8]) -> Result<usize> {
+        let req = ShardRequest::prepare(
+            THREAD_ID.get(),
+            ShardRequestKind::Write(block_addr, buf.to_vec()),
+        );
+        let id = req.id();
+        GLOBAL_SHARD_REQUEST_QUEUE
+            .push(req)
+            .map_err(|_| ())
+            .unwrap();
+
+        loop {
+            match PRIVATE_SHARD_RESPONSE_QUEUE.with(|e| e.get().unwrap().pop()) {
+                Ok(v) => {
+                    assert!(v.recipient == THREAD_ID.get() && v.id == id);
+                    let ShardResponseKind::Write(v) = v.response else {
+                        unreachable!()
+                    };
+                    return v;
+                }
+                Err(concurrent_queue::PopError::Closed) => unreachable!(),
+                Err(concurrent_queue::PopError::Empty) => {
+                    yield_now().await;
+                    continue;
+                }
+            }
+        }
+    }
+
+    pub async fn write_at_batched(&mut self) {}
 }
 
 pub struct ShardedFileSystemIter<D: Disk> {
-    current: u64,
+    current: usize,
     fs: FileSystem<D>,
-    num_shards: u64,
+    num_shards: usize,
 }
 
 impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
@@ -360,10 +431,12 @@ impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
 
         let current = self.current;
         self.current += 1;
-        let num_blocks = self.fs.disk.size().unwrap() / BLOCK_SIZE;
-        let num_blocks_per_thread = num_blocks.div_ceil(self.num_shards);
-        let this_shard_blocks = (current * num_blocks_per_thread..num_blocks)
-            .step_by((current * num_blocks_per_thread) as usize);
+        let num_blocks = self.fs.disk.size().unwrap().div_ceil(BLOCK_SIZE)
+            - self.fs.reserved_blocks()
+            - (HEADER_RING + 4);
+        let start = self.fs.reserved_blocks() + HEADER_RING + 4;
+        let end = self.fs.disk.size().unwrap().div_ceil(BLOCK_SIZE);
+        let this_shard_blocks = (start + current as u64 * 4..end).step_by((current * 4) as usize);
         let mut allocator = Allocator::default();
         this_shard_blocks
             .map(|e| unsafe {
@@ -388,16 +461,21 @@ impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
             cipher_opt: None,
             compress_cache: Vec::new(),
             node_usages: BTreeMap::new(),
+            disk_size: self.fs.disk_size,
         })
     }
 }
 
 impl<D: Disk + Send> Shard for FileSystem<D> {
-    fn shards(self, num_shards: u64) -> impl Iterator<Item = Self> {
+    fn shards(self, num_shards: usize) -> impl Iterator<Item = Self> {
         ShardedFileSystemIter {
             current: 0,
             fs: self,
             num_shards,
         }
     }
+}
+
+pub fn target_thread_id(key: u64, num_shards: usize) -> usize {
+    key.div(4).rem_euclid(num_shards as u64) as usize
 }
