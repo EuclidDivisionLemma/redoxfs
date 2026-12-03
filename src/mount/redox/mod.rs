@@ -10,6 +10,7 @@ use runtime::{
     GLOBAL_SHARD_REQUEST_QUEUE, GLOBAL_SHARD_RESPONSE_QUEUE, PRIVATE_SHARD_REQUEST_QUEUE,
     PRIVATE_SHARD_RESPONSE_QUEUE, Runtime, Shard, ShardRequest, ShardRequestKind,
     ShardRequestQueue, ShardResponse, ShardResponseKind, ShardResponseQueue, Sharded, THREAD_ID,
+    THREADS_READY,
 };
 use std::io;
 use std::path::Path;
@@ -353,6 +354,7 @@ where
     )?;
 
     runtime.start_threads(thread_main);
+    THREADS_READY.store(true, Ordering::SeqCst);
 
     futures_lite::future::block_on(handle::<D>(
         || runtime.end_threads(),

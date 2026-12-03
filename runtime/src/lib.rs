@@ -145,3 +145,5 @@ thread_local! {
 pub static GLOBAL_SHARD_REQUEST_QUEUE: ConcurrentQueue<ShardRequest> = ConcurrentQueue::unbounded();
 pub static GLOBAL_SHARD_RESPONSE_QUEUE: ConcurrentQueue<ShardResponse> =
     ConcurrentQueue::unbounded();
+
+pub static THREADS_READY: AtomicBool = AtomicBool::new(false);

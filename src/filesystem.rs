@@ -7,10 +7,13 @@ use alloc::{
 };
 use runtime::{
     GLOBAL_SHARD_REQUEST_QUEUE, GLOBAL_SHARD_RESPONSE_QUEUE, PRIVATE_SHARD_RESPONSE_QUEUE, Shard,
-    ShardRequest, ShardRequestKind, ShardResponseKind, THREAD_ID,
+    ShardRequest, ShardRequestKind, ShardResponseKind, THREAD_ID, THREADS_READY,
 };
 use smol::future::yield_now;
-use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
+use syscall::{
+    EIO,
+    error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result},
+};
 use xts_mode::{Xts128, get_tweak_default};
 
 #[cfg(feature = "std")]
@@ -355,6 +358,18 @@ impl<D: Disk> FileSystem<D> {
     }
 
     pub async unsafe fn read_at(&mut self, block_addr: u64, num_bytes: usize) -> Result<Vec<u8>> {
+        if !THREADS_READY.load(core::sync::atomic::Ordering::SeqCst) {
+            let mut buffer = Vec::with_capacity(num_bytes);
+            buffer.resize(num_bytes, 0);
+            let num_written =
+                unsafe { self.disk.read_at(block_addr, buffer.as_mut_slice()).await? };
+            if num_written != num_bytes {
+                return Err(Error::new(EIO));
+            } else {
+                return Ok(buffer);
+            }
+        }
+
         let req = ShardRequest::prepare(
             THREAD_ID.get(),
             ShardRequestKind::Read(block_addr, num_bytes),
@@ -384,6 +399,9 @@ impl<D: Disk> FileSystem<D> {
     }
 
     pub async unsafe fn write_at(&mut self, block_addr: u64, buf: &[u8]) -> Result<usize> {
+        if !THREADS_READY.load(core::sync::atomic::Ordering::SeqCst) {
+            return unsafe { self.disk.write_at(block_addr, buf).await };
+        }
         let req = ShardRequest::prepare(
             THREAD_ID.get(),
             ShardRequestKind::Write(block_addr, buf.to_vec()),
@@ -431,28 +449,21 @@ impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
 
         let current = self.current;
         self.current += 1;
-        let num_blocks = self.fs.disk.size().unwrap().div_ceil(BLOCK_SIZE)
-            - self.fs.reserved_blocks()
-            - (HEADER_RING + 4);
         let start = self.fs.reserved_blocks() + HEADER_RING + 4;
         let end = self.fs.disk.size().unwrap().div_ceil(BLOCK_SIZE);
-        let this_shard_blocks = (start + current as u64 * 4..end).step_by((current * 4) as usize);
+        let this_shard_blocks = (start + current as u64 * 4..end).step_by(self.num_shards * 4);
         let mut allocator = Allocator::default();
-        this_shard_blocks
-            .map(|e| unsafe {
-                BlockAddr::new(
-                    e,
-                    BlockMeta {
-                        level: BlockLevel::default(),
-                        decomp_level: None,
-                    },
-                )
-            })
-            .for_each(|e| {
-                if let Some(e) = unsafe { self.fs.allocator_mut().allocate_exact(e) } {
+        this_shard_blocks.map(|e| e..e + 4).for_each(|blocks| {
+            for i in blocks {
+                if let Some(e) = unsafe {
+                    self.fs
+                        .allocator_mut()
+                        .allocate_exact(BlockAddr::new(i, BlockMeta::default()))
+                } {
                     allocator.deallocate(e);
                 }
-            });
+            }
+        });
         Some(FileSystem::<D> {
             disk: self.fs.disk.clone(),
             block: self.fs.block,
