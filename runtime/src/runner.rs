@@ -32,12 +32,23 @@ impl ThreadPool {
             self.threads.push((
                 current,
                 cpu_id,
-                Some(std::thread::spawn(move || {
-                    let mut bitset = Bitset::empty(num_cpus);
-                    bitset.set(cpu_id);
-                    sched_setaffinity(&bitset).unwrap();
-                    f(shard, current, request_queue, response_queue)
-                })),
+                Some(
+                    std::thread::Builder::new()
+                        .stack_size(4194304) // set 4 MiB stack size (3 MiB works, while 2MiB crashes)
+                        .spawn(move || {
+                            let mut bitset = Bitset::empty(num_cpus);
+                            bitset.set(cpu_id);
+                            sched_setaffinity(&bitset).unwrap();
+                            f(shard, current, request_queue, response_queue)
+                        })
+                        .expect(
+                            &format!(
+                                "Failed to spawn worker thread {} on CPU {}",
+                                current, cpu_id,
+                            )
+                            .to_string(),
+                        ),
+                ),
             ));
         }
     }
