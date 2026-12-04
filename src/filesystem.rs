@@ -36,7 +36,6 @@ pub struct FileSystem<D: Disk> {
     //TODO: make private
     pub header: Header,
     pub(crate) allocator: Allocator,
-    pub(crate) cipher_opt: Option<Xts128<Aes128>>,
     pub(crate) compress_cache: Vec<u8>,
     pub node_usages: BTreeMap<u32, u64>,
     disk_size: u64,
@@ -106,7 +105,6 @@ impl<D: Disk> FileSystem<D> {
                 block,
                 header,
                 allocator: Allocator::default(),
-                cipher_opt,
                 compress_cache: compress_cache(),
                 node_usages: BTreeMap::new(),
                 disk_size: size,
@@ -133,6 +131,18 @@ impl<D: Disk> FileSystem<D> {
         ctime_nsec: u32,
     ) -> Result<Self> {
         Self::create_reserved(disk, password_opt, &[], ctime, ctime_nsec).await
+    }
+
+    pub fn clone(&mut self) -> Self {
+        Self {
+            disk: self.disk.clone(),
+            block: self.block,
+            header: self.header,
+            allocator: Allocator::default(),
+            compress_cache: self.compress_cache.clone(),
+            node_usages: self.node_usages.clone(),
+            disk_size: self.disk_size.clone(),
+        }
     }
 
     /// Create a file system on a disk, with reserved data at the beginning
@@ -184,6 +194,11 @@ impl<D: Disk> FileSystem<D> {
             }
             None => None,
         };
+        let _ = cipher_opt.and_then(|e| {
+            encryption::init(e);
+            Option::<Xts128<Aes128>>::None
+        });
+
         let size = disk.size().unwrap().div_ceil(BLOCK_SIZE);
 
         let mut fs = FileSystem {
@@ -191,7 +206,6 @@ impl<D: Disk> FileSystem<D> {
             block: block_offset,
             header,
             allocator: Allocator::default(),
-            cipher_opt,
             compress_cache: compress_cache(),
             node_usages: BTreeMap::new(),
             disk_size: size,
@@ -323,36 +337,6 @@ impl<D: Disk> FileSystem<D> {
         Ok(())
     }
 
-    pub(crate) fn decrypt(&mut self, data: &mut [u8], addr: BlockAddr) -> bool {
-        if let Some(ref cipher) = self.cipher_opt {
-            cipher.decrypt_area(
-                data,
-                BLOCK_SIZE as usize,
-                addr.index().into(),
-                get_tweak_default,
-            );
-            true
-        } else {
-            // Do nothing if encryption is disabled
-            false
-        }
-    }
-
-    pub(crate) fn encrypt(&mut self, data: &mut [u8], addr: BlockAddr) -> bool {
-        if let Some(ref cipher) = self.cipher_opt {
-            cipher.encrypt_area(
-                data,
-                BLOCK_SIZE as usize,
-                addr.index().into(),
-                get_tweak_default,
-            );
-            true
-        } else {
-            // Do nothing if encryption is disabled
-            false
-        }
-    }
-
     pub fn reserved_blocks(&self) -> u64 {
         self.block
     }
@@ -444,6 +428,7 @@ impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.current == self.num_shards {
+            assert!(self.fs.allocator().free() == 0);
             return None;
         }
 
@@ -469,7 +454,6 @@ impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
             block: self.fs.block,
             header: self.fs.header,
             allocator,
-            cipher_opt: None,
             compress_cache: Vec::new(),
             node_usages: BTreeMap::new(),
             disk_size: self.fs.disk_size,
@@ -489,4 +473,52 @@ impl<D: Disk + Send> Shard for FileSystem<D> {
 
 pub fn target_thread_id(key: u64, num_shards: usize) -> usize {
     key.div(4).rem_euclid(num_shards as u64) as usize
+}
+
+pub mod encryption {
+    use aes::Aes128;
+    use xts_mode::Xts128;
+
+    use crate::{BLOCK_SIZE, BlockAddr};
+
+    static ENCRYPTION_KEY: std::sync::OnceLock<Xts128<Aes128>> = std::sync::OnceLock::new();
+
+    pub fn init(key: Xts128<Aes128>) {
+        ENCRYPTION_KEY
+            .set(key)
+            .map_err(|_| ())
+            .expect("Key must initialised once");
+    }
+
+    pub fn redoxfs_encrypt(data: &mut [u8], addr: BlockAddr) -> bool {
+        if let Some(cipher) = ENCRYPTION_KEY.get() {
+            cipher.encrypt_area(
+                data,
+                BLOCK_SIZE as usize,
+                addr.index().into(),
+                xts_mode::get_tweak_default,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redoxfs_decrypt(data: &mut [u8], addr: BlockAddr) -> bool {
+        if let Some(cipher) = ENCRYPTION_KEY.get() {
+            cipher.decrypt_area(
+                data,
+                BLOCK_SIZE as usize,
+                addr.index().into(),
+                xts_mode::get_tweak_default,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_opt() -> Option<&'static Xts128<Aes128>> {
+        ENCRYPTION_KEY.get()
+    }
 }

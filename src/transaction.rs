@@ -16,6 +16,7 @@ use crate::{
     BlockLevel, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH, DirEntry, DirList, Disk,
     FileSystem, HEADER_RING, Header, Node, NodeFlags, NodeLevel, NodeLevelData, RecordRaw,
     ReleaseList, TreeData, TreePtr,
+    filesystem::encryption,
     htree::{self, HTreeHash, HTreeNode, HTreePtr},
 };
 
@@ -273,7 +274,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         let mut batch = Vec::with_capacity(self.write_cache.len());
         let mut expected_written = 0;
         for (addr, raw) in self.write_cache.iter_mut() {
-            self.fs.encrypt(raw, *addr);
+            encryption::redoxfs_encrypt(raw, *addr);
             batch.push((self.fs.reserved_blocks() + addr.index(), raw.as_slice()));
             expected_written += raw.len();
         }
@@ -302,7 +303,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         }
 
         // Update header to next generation
-        let generation = self.header.update(self.fs.cipher_opt.as_ref());
+        let generation = self.header.update(encryption::get_opt());
         let gen_block = generation % HEADER_RING;
 
         // Write header
@@ -355,7 +356,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 data.copy_from_slice(result.as_slice());
             };
 
-            self.fs.decrypt(&mut data, ptr.addr());
+            encryption::redoxfs_decrypt(&mut data, ptr.addr());
         }
 
         let block = BlockData::new(ptr.addr(), data);

@@ -22,10 +22,10 @@ impl ThreadPool {
         shard_responses: &Vec<ShardResponseQueue>,
         thread_id: &mut usize,
     ) {
-        let current = *thread_id;
-        *thread_id += 1;
         let num_cpus = self.cpuset.entries().count();
         for cpu_id in self.cpuset.entries() {
+            let current = *thread_id;
+            *thread_id += 1;
             let response_queue = shard_responses[current].clone();
             let request_queue = shard_requests[current].clone();
             let shard = shards[current].take().unwrap();
@@ -105,7 +105,7 @@ impl<T: Send + 'static> Runtime<T> {
             let cpus = hw_info
                 .map()
                 .iter()
-                .filter(|(_, v)| **v == node_id)
+                .filter(|(c, v)| **v == node_id && **c != 0)
                 .map(|(k, _)| k);
             let num_cpus = cpus.clone().count();
             let mut cpuset = Bitset::empty(num_cpus);

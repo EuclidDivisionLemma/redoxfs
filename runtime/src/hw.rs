@@ -169,7 +169,8 @@ mod os {
 
 #[cfg(target_os = "redox")]
 mod os {
-    use std::{collections::HashMap, fs::File, io::Read};
+
+    use std::{collections::HashMap, fs::File, io::Read, slice};
 
     use libredox::pthread_self;
     use syscall::CpuSet;
@@ -177,7 +178,19 @@ mod os {
     use crate::hw::HwInfo;
 
     pub fn init() -> HwInfo {
-        let cpuset = libredox::call::sched_get_affinity(unsafe { pthread_self() }).unwrap();
+        // todo: `libredox::call::sched_get_affinity` returns `Err(EOPNOTSUPP)`
+        // find out why
+        let thread_fd = libredox::call::current_thread_fd_unstable();
+
+        let sched_affinity = libredox::call::dup(thread_fd, b"sched-affinity").unwrap();
+        let mut cpuset = CpuSet::empty();
+        libredox::call::read(sched_affinity, unsafe {
+            slice::from_raw_parts_mut(
+                core::ptr::from_mut(&mut cpuset) as *mut u8,
+                size_of::<CpuSet>(),
+            )
+        })
+        .unwrap();
         let cpuset = super::Bitset(bytemuck::cast_slice(cpuset.raw()).to_vec());
         let mut nodeset = CpuSet::empty();
         let mut hashmap = HashMap::new();

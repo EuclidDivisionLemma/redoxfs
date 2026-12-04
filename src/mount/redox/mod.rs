@@ -311,13 +311,23 @@ async fn handle<D: Disk + 'static>(
 //FIXME: mut callback is not mut
 #[allow(unused_mut)]
 
-pub fn mount<D, P, T, F>(filesystem: FileSystem<D>, mountpoint: P, mut callback: F) -> io::Result<T>
+pub fn mount<D, P, T, F>(
+    mut filesystem: FileSystem<D>,
+    mountpoint: P,
+    mut callback: F,
+) -> io::Result<T>
 where
     D: Disk + Send + 'static,
     P: AsRef<Path>,
     F: FnOnce(&Path) -> T,
 {
     let hw_info = runtime::hw::init();
+
+    if hw_info.cpuset().entries().count() < 3 {
+        log::error!("RedoxFS needs at least 3 CPUs to work");
+        std::process::exit(-1);
+    }
+
     let shard_responses = Vec::from_fn(hw_info.cpuset().entries().count(), |_i| {
         Arc::new(ConcurrentQueue::unbounded())
     });
@@ -335,15 +345,14 @@ where
     let mounted_path = format!("/scheme/{}", mountpoint.display());
 
     let mut state = SchemeState::new();
+
+    let master_fs = Sharded::new(filesystem.clone());
+
     let mut shards = filesystem
-        .shards(runtime.hw_info().cpuset().entries().count())
+        .shards(runtime.hw_info().cpuset().entries().count() - 1)
         .map(|e| Sharded::new(e));
 
-    let mut scheme = FileScheme::new(
-        scheme_name,
-        mounted_path.clone(),
-        shards.next().expect("expected atleast one shard"),
-    )?;
+    let mut scheme = FileScheme::new(scheme_name, mounted_path.clone(), master_fs)?;
     let shards = shards.map(|e| scheme.new_additional(e)).collect::<Vec<_>>();
     runtime.set_shards(shards);
 
@@ -352,7 +361,7 @@ where
         &format!("{}", mountpoint.display()),
         &mut scheme,
     )?;
-
+    let res = callback(Path::new(&mounted_path));
     runtime.start_threads(thread_main);
     THREADS_READY.store(true, Ordering::SeqCst);
 
@@ -363,8 +372,6 @@ where
         shard_requests,
         shard_responses,
     ))?;
-
-    let res = callback(Path::new(&mounted_path));
 
     // Cleanup on unmount
     futures_lite::future::block_on(scheme.fs.cleanup())?;
