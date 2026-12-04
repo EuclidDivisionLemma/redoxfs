@@ -95,12 +95,25 @@ impl Allocator {
     pub fn allocate_exact(&mut self, exact_addr: BlockAddr) -> Option<BlockAddr> {
         // This function only supports level 0 right now
         assert_eq!(exact_addr.level().0, 0);
+        self.allocate_exact_inner(exact_addr, exact_addr.level())
+    }
+
+    pub fn allocate_exact_inner(
+        &mut self,
+        exact_addr: BlockAddr,
+        minimum_level: BlockLevel, // The minimum level specifies the level below which we don't
+                                   // want the allocator to return free blocks even
+                                   // if they are available
+    ) -> Option<BlockAddr> {
+        assert!(exact_addr.level() >= minimum_level);
         let exact_index = exact_addr.index();
+        let desired_level = exact_addr.level();
+        let mut final_level = 0;
 
         let mut index_opt = None;
 
         // Go from the highest to the lowest level
-        for level in (0..self.levels.len()).rev() {
+        'levels: for level in (0..self.levels.len()).rev() {
             let level_size = 1 << level;
 
             // Split higher block if found
@@ -111,18 +124,40 @@ impl Allocator {
 
             // Look for matching block and remove it
             for &start in self.levels[level].iter() {
-                if start <= exact_index {
-                    let end = start + level_size;
-                    if end > exact_index {
-                        self.levels[level].remove(&start);
-                        index_opt = Some(start);
-                        break;
-                    }
+                if start <= exact_index && start + level_size > exact_index {
+                    self.levels[level].remove(&start);
+                    index_opt = Some(start);
+                    break;
                 }
+            }
+
+            // the address may be available, but the level is less than the
+            // minimum desired level, so None
+            if level < minimum_level.0 {
+                if let Some(block) = index_opt {
+                    self.levels[level].insert(block);
+                }
+                return None;
+            }
+
+            // if blocks starting at given addr and with given level
+            // are available, super, break now
+            if level <= desired_level.0 && index_opt.is_some() {
+                final_level = level;
+                break 'levels;
+            }
+
+            // if the current level is the minimum level, whether or not there are free blocks
+            // break
+            if level == minimum_level.0 {
+                final_level = level;
+                break 'levels;
             }
         }
 
-        Some(unsafe { BlockAddr::new(index_opt?, exact_addr.meta()) })
+        let mut meta = exact_addr.meta();
+        meta.level = BlockLevel(final_level);
+        Some(unsafe { BlockAddr::new(index_opt?, meta) })
     }
 
     /// Deallocate the given block, marking it "free" so that it can be re-used later.
@@ -391,4 +426,62 @@ fn allocator_test() {
     for level in 0..alloc.levels.len() {
         assert_eq!(alloc.levels[level], [0u64; 0].into());
     }
+}
+
+#[test]
+fn allocator_non_zero_level_test() {
+    let mut allocator = Allocator::default();
+
+    allocator.deallocate(unsafe { BlockAddr::new(128, BlockMeta::new(BlockLevel(15))) });
+
+    let res1 = allocator
+        .allocate_exact_inner(
+            unsafe { BlockAddr::new(368, BlockMeta::new(BlockLevel(4))) },
+            BlockLevel(4),
+        )
+        .unwrap();
+    assert!(res1.index() == 368 && res1.level().0 == 4);
+
+    assert!(
+        allocator
+            .allocate_exact_inner(
+                unsafe { BlockAddr::new(370, BlockMeta::new(BlockLevel(3))) },
+                BlockLevel(3)
+            )
+            .is_none()
+    );
+
+    allocator = Default::default();
+
+    allocator.deallocate(unsafe { BlockAddr::new(16, BlockMeta::new(BlockLevel(4))) });
+    allocator.deallocate(unsafe { BlockAddr::new(1, BlockMeta::new(BlockLevel(1))) });
+    let res = allocator
+        .allocate_exact_inner(
+            unsafe { BlockAddr::new(24, BlockMeta::new(BlockLevel(1))) },
+            BlockLevel(1),
+        )
+        .unwrap();
+
+    assert!(res.index() == 24 && res.level().0 == 1);
+    assert!(*allocator.levels[3].first().unwrap() == 16 && allocator.levels[3].len() == 1);
+    assert!(*allocator.levels[2].first().unwrap() == 28 && allocator.levels[2].len() == 1);
+    assert!(
+        allocator.levels[1].get(&26).is_some()
+            && allocator.levels[1].get(&1).is_some()
+            && allocator.levels[1].len() == 2
+    );
+
+    let res = allocator.allocate_exact_inner(
+        unsafe { BlockAddr::new(26, BlockMeta::new(BlockLevel(8))) },
+        BlockLevel(8),
+    );
+    assert!(res.is_none());
+
+    let res = allocator
+        .allocate_exact_inner(
+            unsafe { BlockAddr::new(26, BlockMeta::new(BlockLevel(8))) },
+            BlockLevel(0),
+        )
+        .unwrap();
+    assert!(res.level().0 == 1 && res.index() == 26);
 }
