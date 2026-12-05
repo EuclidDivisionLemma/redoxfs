@@ -7,17 +7,18 @@ use redox_scheme::{
     scheme::{SchemeAsync, SchemeState, SchemeSync},
 };
 use runtime::{
-    GLOBAL_SHARD_REQUEST_QUEUE, GLOBAL_SHARD_RESPONSE_QUEUE, PRIVATE_SHARD_REQUEST_QUEUE,
-    PRIVATE_SHARD_RESPONSE_QUEUE, Runtime, Shard, ShardRequest, ShardRequestKind,
-    ShardRequestQueue, ShardResponse, ShardResponseKind, ShardResponseQueue, Sharded, THREAD_ID,
-    THREADS_READY,
+    NUM_SHARDS, PRIVATE_SHARD_REQUEST_QUEUE, Runtime, Shard, ShardRequest, ShardRequestKind,
+    ShardRequestQueue, Sharded, THREAD_ID, THREADS_READY,
 };
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use syscall::{EIO, Error, Result};
 
-use crate::{BLOCK_SIZE, Disk, FileSystem, IS_UMT, filesystem::target_thread_id};
+use crate::{
+    BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, FileSystem, IS_UMT,
+    filesystem::{GLOBAL_REQUEST_QUEUE, target_thread_id},
+};
 
 use self::scheme::FileScheme;
 
@@ -33,9 +34,7 @@ fn thread_main<D: Disk + Send + 'static>(
     scheme: FileScheme<D>,
     thread_id: usize,
     shard_requests: ShardRequestQueue,
-    shard_responses: ShardResponseQueue,
 ) {
-    PRIVATE_SHARD_RESPONSE_QUEUE.with(|e| e.set(shard_responses).unwrap());
     PRIVATE_SHARD_REQUEST_QUEUE.with(|e| e.set(shard_requests).unwrap());
     THREAD_ID.with(|e| e.set(thread_id));
 
@@ -99,58 +98,56 @@ fn thread_main<D: Disk + Send + 'static>(
 
     let handle_shard_requests = async || {
         while IS_UMT.load(Ordering::Relaxed) == 0 {
-            let req = PRIVATE_SHARD_REQUEST_QUEUE.with(|e| e.get().unwrap().pop());
-            match &req {
-                Ok(v) => match &v.request {
-                    ShardRequestKind::Read(block, num_bytes) => {
-                        let mut buf = Vec::with_capacity(*num_bytes as usize);
-                        let result = match unsafe {
-                            scheme
-                                .borrow_mut()
-                                .fs
-                                .disk
-                                .read_at(*block, buf.as_mut_slice())
-                                .await
-                        } {
-                            Ok(v) => {
-                                if v == *num_bytes {
-                                    Ok(buf)
-                                } else {
-                                    Err(Error::new(EIO))
+            let mut req = PRIVATE_SHARD_REQUEST_QUEUE.with(|e| e.get().unwrap().pop());
+            match &mut req {
+                Ok(v) => {
+                    if v.counter.load(Ordering::Relaxed) < 0 {
+                        continue;
+                    }
+
+                    match &mut v.request {
+                        ShardRequestKind::Read(block, buf) => {
+                            match unsafe {
+                                scheme
+                                    .borrow_mut()
+                                    .fs
+                                    .disk
+                                    .read_at(*block, buf.as_mut())
+                                    .await
+                            } {
+                                Ok(num_bytes) => {
+                                    if num_bytes == buf.as_ref().len() {
+                                        v.counter.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    } else {
+                                        v.counter.store(-EIO as isize, Ordering::Relaxed);
+                                    }
                                 }
+                                Err(e) => v.counter.store(-e.errno as isize, Ordering::Relaxed),
+                            };
+                        }
+                        ShardRequestKind::Write(block_addr, buf) => {
+                            let result = unsafe {
+                                scheme
+                                    .borrow_mut()
+                                    .fs
+                                    .disk
+                                    .write_at(*block_addr, buf.as_ref())
+                                    .await
+                            };
+                            match result {
+                                Ok(num_bytes) => {
+                                    if num_bytes == buf.as_ref().len() {
+                                        v.counter.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        v.counter.store(-EIO as isize, Ordering::Relaxed);
+                                    }
+                                }
+                                Err(e) => v.counter.store(-e.errno as isize, Ordering::Relaxed),
                             }
-                            Err(e) => Err(e),
-                        };
-                        let response = ShardResponse {
-                            recipient: v.thread_id(),
-                            id: v.id(),
-                            response: ShardResponseKind::Read(result),
-                        };
-                        GLOBAL_SHARD_RESPONSE_QUEUE
-                            .push(response)
-                            .map_err(|_| ())
-                            .unwrap();
-                    }
-                    ShardRequestKind::Write(block_addr, buf) => {
-                        let result = unsafe {
-                            scheme
-                                .borrow_mut()
-                                .fs
-                                .disk
-                                .write_at(*block_addr, buf.as_slice())
-                                .await
-                        };
-                        let response = ShardResponse {
-                            recipient: v.thread_id(),
-                            id: v.id(),
-                            response: ShardResponseKind::Write(result),
-                        };
-                        GLOBAL_SHARD_RESPONSE_QUEUE
-                            .push(response)
-                            .map_err(|_| ())
-                            .unwrap();
-                    }
-                },
+                        }
+                    };
+                }
                 Err(concurrent_queue::PopError::Closed) => unreachable!("Unexpected queue close"),
                 Err(concurrent_queue::PopError::Empty) => yield_now().await,
             }
@@ -164,12 +161,10 @@ fn thread_main<D: Disk + Send + 'static>(
     futures_lite::future::block_on(jh);
 }
 
-async fn handle<D: Disk + 'static>(
+async fn handle<D: Disk + Send + 'static>(
     mut shutdown: impl FnMut(),
     socket: &Socket,
     _state: &mut SchemeState,
-    shard_requests: Vec<ShardRequestQueue>,
-    shard_responses: Vec<ShardResponseQueue>,
 ) -> Result<()> {
     let mut shutdown = async || -> Result<()> {
         while IS_UMT.load(Ordering::Relaxed) != 0 {
@@ -197,113 +192,13 @@ async fn handle<D: Disk + 'static>(
         Ok(())
     };
 
-    let get_responses = async || -> Result<()> {
-        while IS_UMT.load(Ordering::Relaxed) == 0 {
-            match SCHEME_RESPONSE_QUEUE.pop() {
-                Ok(response) => {
-                    if !socket.write_response(response, SignalBehavior::Restart)? {
-                        break;
-                    }
-                }
-                Err(concurrent_queue::PopError::Empty) => yield_now().await,
-                Err(concurrent_queue::PopError::Closed) => {
-                    unreachable!("Did not expect queue to close")
-                }
-            }
-        }
-
-        // consume remaining respones
-        loop {
-            match SCHEME_RESPONSE_QUEUE.pop() {
-                Ok(response) => {
-                    assert!(
-                        socket.write_response(response, SignalBehavior::Restart)?,
-                        "Failed to write response"
-                    );
-                }
-                Err(concurrent_queue::PopError::Empty) => {
-                    if ALL_THREADS_SHUTDOWN.load(Ordering::Relaxed) {
-                        break;
-                    } else {
-                        yield_now().await
-                    }
-                }
-                Err(concurrent_queue::PopError::Closed) => {
-                    unreachable!("Did not expect queue to close")
-                }
-            }
-        }
-        // close the queue only after all threads have ended by checking `ALL_THREADS_SHUTDOWN`
-        assert!(SCHEME_RESPONSE_QUEUE.close());
-        Ok(())
-    };
-
-    let serve_shard_requests = async || -> Result<()> {
-        while IS_UMT.load(Ordering::Relaxed) == 0 {
-            match GLOBAL_SHARD_REQUEST_QUEUE.pop() {
-                Ok(req) => serve_shard_request(req, &shard_requests).await,
-                Err(concurrent_queue::PopError::Closed) => unreachable!("Unexpected queue close"),
-                Err(concurrent_queue::PopError::Empty) => yield_now().await,
-            }
-        }
-
-        // consume pending requests
-        loop {
-            match GLOBAL_SHARD_REQUEST_QUEUE.pop() {
-                Ok(_request) => {}
-                Err(concurrent_queue::PopError::Closed) => unreachable!("Unexpected queue close"),
-                Err(concurrent_queue::PopError::Empty) => {
-                    if ALL_THREADS_SHUTDOWN.load(Ordering::Relaxed) {
-                        break;
-                    } else {
-                        yield_now().await
-                    }
-                }
-            }
-        }
-        assert!(GLOBAL_SHARD_REQUEST_QUEUE.close());
-        Ok(())
-    };
-
-    let serve_shard_responses = async || -> Result<()> {
-        while IS_UMT.load(Ordering::Acquire) == 0 {
-            match GLOBAL_SHARD_RESPONSE_QUEUE.pop() {
-                Ok(resp) => serve_shard_response(resp, &shard_responses),
-                Err(concurrent_queue::PopError::Closed) => unreachable!("unexpected queue close"),
-                Err(concurrent_queue::PopError::Empty) => yield_now().await,
-            }
-        }
-
-        loop {
-            match GLOBAL_SHARD_RESPONSE_QUEUE.pop() {
-                Ok(resp) => serve_shard_response(resp, &shard_responses),
-                Err(concurrent_queue::PopError::Closed) => unreachable!("unexpected queue close"),
-                Err(concurrent_queue::PopError::Empty) => {
-                    if ALL_THREADS_SHUTDOWN.load(Ordering::Acquire) {
-                        break;
-                    } else {
-                        yield_now().await
-                    }
-                }
-            }
-        }
-        assert!(GLOBAL_SHARD_RESPONSE_QUEUE.close());
-        Ok(())
-    };
-
     let executor = smol::LocalExecutor::new();
 
-    let jh0 = executor.spawn(get_responses());
-    let jh1 = executor.spawn(put_requests());
-    let jh2 = executor.spawn(serve_shard_requests());
-    let jh3 = executor.spawn(shutdown());
-    let jh4 = executor.spawn(serve_shard_responses());
+    let jh0 = executor.spawn(put_requests());
+    let jh1 = executor.spawn(shutdown());
 
     jh0.await?;
     jh1.await?;
-    jh2.await?;
-    jh3.await?;
-    jh4.await?;
 
     Ok(())
 }
@@ -321,22 +216,19 @@ where
     P: AsRef<Path>,
     F: FnOnce(&Path) -> T,
 {
+    THREAD_ID.set(usize::MAX);
     let hw_info = runtime::hw::init();
 
     if hw_info.cpuset().entries().count() < 3 {
         log::error!("RedoxFS needs at least 3 CPUs to work");
         std::process::exit(-1);
     }
-
-    let shard_responses = Vec::from_fn(hw_info.cpuset().entries().count(), |_i| {
-        Arc::new(ConcurrentQueue::unbounded())
-    });
-    let shard_requests = Vec::from_fn(hw_info.cpuset().entries().count(), |_i| {
-        Arc::new(ConcurrentQueue::unbounded())
-    });
-
-    let mut runtime =
-        Runtime::<FileScheme<D>>::new(shard_requests.clone(), shard_responses.clone(), hw_info);
+    let num_shards = hw_info.cpuset().entries().count() - 1;
+    NUM_SHARDS.set(num_shards).unwrap();
+    unsafe {
+        filesystem.set_request_queues();
+    }
+    let mut runtime = Runtime::<FileScheme<D>>::new(filesystem.request_queues(), hw_info);
 
     let mountpoint = mountpoint.as_ref();
     let socket = Socket::create()?;
@@ -348,104 +240,31 @@ where
 
     let master_fs = Sharded::new(filesystem.clone());
 
-    let mut shards = filesystem
-        .shards(runtime.hw_info().cpuset().entries().count() - 1)
-        .map(|e| Sharded::new(e));
+    let mut shards = filesystem.shards(num_shards).map(|e| Sharded::new(e));
 
-    let mut scheme = FileScheme::new(scheme_name, mounted_path.clone(), master_fs)?;
-    let shards = shards.map(|e| scheme.new_additional(e)).collect::<Vec<_>>();
+    let mut scheme = RefCell::new(FileScheme::new(
+        scheme_name,
+        mounted_path.clone(),
+        master_fs,
+    )?);
+    let shards = shards
+        .map(|e| scheme.borrow().new_additional(e))
+        .collect::<Vec<_>>();
     runtime.set_shards(shards);
 
     redox_scheme::scheme::register_async_scheme(
         &socket,
         &format!("{}", mountpoint.display()),
-        &mut scheme,
+        &mut *scheme.borrow_mut(),
     )?;
     let res = callback(Path::new(&mounted_path));
     runtime.start_threads(thread_main);
     THREADS_READY.store(true, Ordering::SeqCst);
 
-    futures_lite::future::block_on(handle::<D>(
-        || runtime.end_threads(),
-        &socket,
-        &mut state,
-        shard_requests,
-        shard_responses,
-    ))?;
+    futures_lite::future::block_on(handle::<D>(|| runtime.end_threads(), &socket, &mut state))?;
 
     // Cleanup on unmount
-    futures_lite::future::block_on(scheme.fs.cleanup())?;
+    futures_lite::future::block_on(scheme.borrow_mut().fs.cleanup())?;
 
     Ok(res)
 }
-
-async fn serve_shard_request(req: ShardRequest, queue: &Vec<ShardRequestQueue>) {
-    let num_shards = queue.len();
-    match &req.request {
-        ShardRequestKind::Read(block_addr, num_bytes) => {
-            let num_bytes = *num_bytes as u64;
-            let boundary = block_addr.next_multiple_of(4);
-            if *block_addr + num_bytes.div_ceil(BLOCK_SIZE) <= boundary {
-                let target_thread_id = target_thread_id(*block_addr, num_shards);
-                queue[target_thread_id].push(req).map_err(|_| ()).unwrap();
-                return;
-            }
-            let start_block = block_addr;
-            let end_block = block_addr.add(num_bytes.div_ceil(BLOCK_SIZE));
-            let mut curr = *start_block;
-
-            while curr < end_block {
-                let num_bytes = core::cmp::min(
-                    (curr.next_multiple_of(4) - curr) * BLOCK_SIZE,
-                    start_block.add(num_bytes) - (curr * BLOCK_SIZE),
-                );
-                let target_thread_id = target_thread_id(curr, num_shards);
-                queue[target_thread_id]
-                    .push(ShardRequest::prepare(
-                        req.thread_id(),
-                        ShardRequestKind::Read(curr, num_bytes as usize),
-                    ))
-                    .map_err(|_| ())
-                    .unwrap();
-                curr += num_bytes.div_ceil(BLOCK_SIZE);
-                yield_now().await;
-            }
-        }
-        ShardRequestKind::Write(block_addr, buf) => {
-            let num_bytes = buf.len() as u64;
-            let boundary = block_addr.next_multiple_of(4);
-            if *block_addr + num_bytes.div_ceil(BLOCK_SIZE) <= boundary {
-                let target_thread_id = target_thread_id(*block_addr, num_shards);
-                queue[target_thread_id].push(req).map_err(|_| ()).unwrap();
-                return;
-            }
-            let start_block = block_addr;
-            let end_block = block_addr.add(num_bytes.div_ceil(BLOCK_SIZE));
-            let mut curr = *start_block;
-            let mut curr_offset = 0;
-
-            while curr < end_block {
-                let num_bytes = core::cmp::min(
-                    (curr.next_multiple_of(4) - curr) * BLOCK_SIZE,
-                    start_block.add(num_bytes) - (curr * BLOCK_SIZE),
-                );
-                let target_thread_id = target_thread_id(curr, num_shards);
-                queue[target_thread_id]
-                    .push(ShardRequest::prepare(
-                        req.thread_id(),
-                        ShardRequestKind::Write(
-                            curr,
-                            buf[curr_offset as usize..(curr_offset + num_bytes) as usize].to_vec(),
-                        ),
-                    ))
-                    .map_err(|_| ())
-                    .unwrap();
-                curr += num_bytes.div_ceil(BLOCK_SIZE);
-                curr_offset += num_bytes;
-                yield_now().await;
-            }
-        }
-    }
-}
-
-fn serve_shard_response(resp: ShardResponse, queue: &Vec<ShardResponseQueue>) {}

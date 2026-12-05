@@ -10,18 +10,21 @@ pub mod hw;
 mod runner;
 
 use std::{
+    alloc::{Layout, alloc},
     cell::{Cell, OnceCell},
     ops::{Deref, DerefMut},
+    slice,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize},
     },
 };
 
 use concurrent_queue::ConcurrentQueue;
+use futures_lite::future::yield_now;
 pub use runner::{Receiver, Runtime, Sender};
 
-use syscall::error::Result;
+use syscall::{EBUSY, Error, error::Result};
 
 use crate::hw::Bitset;
 
@@ -83,51 +86,17 @@ thread_local! {
 
 pub struct ShardRequest {
     /// The thread that initiated the request.
-    requestor: usize,
-    /// A per-thread unique number that identifies this request.
-    id: u64,
+    pub requestor: usize,
+    pub counter: Arc<AtomicIsize>,
     pub request: ShardRequestKind,
 }
 
-impl ShardRequest {
-    pub fn prepare(requestor: usize, request: ShardRequestKind) -> Self {
-        Self {
-            requestor,
-            id: SHARD_REQUEST_ID.with(|e| e.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
-            request,
-        }
-    }
-
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    pub fn thread_id(&self) -> usize {
-        self.requestor
-    }
-}
-
 pub enum ShardRequestKind {
-    Read(u64, usize),    // block-addr, num bytes
-    Write(u64, Vec<u8>), // block addr, data to write
-}
-
-pub struct ShardResponse {
-    /// The thread for which this response is intended. This is same as the `requestor` field of the
-    /// corresponding request.
-    pub recipient: usize,
-    /// A per-thread unique number that identifies the request corresponding to this reponse.
-    pub id: u64,
-    pub response: ShardResponseKind,
-}
-
-pub enum ShardResponseKind {
-    Read(Result<Vec<u8>>),
-    Write(Result<usize>), // num blocks
+    Read(u64, OwnedArray<true>),   // block-addr, buf to read into
+    Write(u64, OwnedArray<false>), // block addr, data to write
 }
 
 pub type ShardRequestQueue = Arc<ConcurrentQueue<ShardRequest>>;
-pub type ShardResponseQueue = Arc<ConcurrentQueue<ShardResponse>>;
 
 pub struct ThreadInfo {
     pub num_shards: usize,
@@ -137,13 +106,134 @@ pub struct ThreadInfo {
 
 thread_local! {
     pub static PRIVATE_SHARD_REQUEST_QUEUE: OnceCell<ShardRequestQueue> = OnceCell::new();
-    pub static PRIVATE_SHARD_RESPONSE_QUEUE: OnceCell<ShardResponseQueue> = OnceCell::new();
-    pub static WAIT_TO_POP: AtomicBool = AtomicBool::new(false);
-    pub static THREAD_ID: Cell<usize> = Cell::new(0);
+    pub static THREAD_ID: Cell<usize> = Cell::new(usize::MAX);
 }
 
-pub static GLOBAL_SHARD_REQUEST_QUEUE: ConcurrentQueue<ShardRequest> = ConcurrentQueue::unbounded();
-pub static GLOBAL_SHARD_RESPONSE_QUEUE: ConcurrentQueue<ShardResponse> =
-    ConcurrentQueue::unbounded();
+pub static NUM_SHARDS: OnceLock<usize> = OnceLock::new();
 
 pub static THREADS_READY: AtomicBool = AtomicBool::new(false);
+
+pub struct OwnedArray<const MUTABLE: bool> {
+    carved: bool,
+    start: *mut u8,
+    length: usize,
+    capacity: usize,
+}
+
+unsafe impl<const MUTABLE: bool> Send for OwnedArray<MUTABLE> {}
+
+impl<const MUTABLE: bool> OwnedArray<MUTABLE> {
+    pub fn new(size: usize) -> Self {
+        let mut v = Vec::new();
+        v.resize(size, 0);
+        let (start, length, capacity) = v.into_raw_parts();
+        OwnedArray {
+            carved: false,
+            start,
+            length,
+            capacity,
+        }
+    }
+    pub unsafe fn to_vec(self) -> Vec<u8> {
+        unsafe { Vec::from_raw_parts(self.start, self.length, self.capacity) }
+    }
+
+    pub fn from_slice(slice: &[u8]) -> OwnedArray<MUTABLE> {
+        OwnedArray {
+            carved: true,
+            start: slice.as_ptr() as *mut u8,
+            length: slice.len(),
+            capacity: slice.len(),
+        }
+    }
+
+    pub fn get_part(&self, start: usize, len: usize) -> OwnedArray<false> {
+        unsafe {
+            let start = self.start.add(start);
+            assert!(start.add(len).addr() < self.start.add(self.length).addr());
+            OwnedArray {
+                carved: true,
+                start,
+                length: len,
+                capacity: len,
+            }
+        }
+    }
+}
+
+impl OwnedArray<true> {
+    pub unsafe fn get_part_mut(&mut self, start: usize, len: usize) -> OwnedArray<true> {
+        unsafe {
+            let start = self.start.add(start);
+            assert!(start.add(len).addr() < self.start.add(self.length).addr());
+            OwnedArray {
+                carved: true,
+                start,
+                length: len,
+                capacity: len,
+            }
+        }
+    }
+
+    pub fn from_mut_slice(slice: &mut [u8]) -> OwnedArray<true> {
+        OwnedArray {
+            carved: true,
+            start: slice.as_mut_ptr(),
+            length: slice.len(),
+            capacity: slice.len(),
+        }
+    }
+}
+
+impl<const MUTABLE: bool> Drop for OwnedArray<MUTABLE> {
+    fn drop(&mut self) {
+        assert!(!self.carved, "Attempt to drop carved slice");
+        let _ = unsafe { Vec::from_raw_parts(self.start, self.length, self.capacity) };
+    }
+}
+
+impl<const MUTABLE: bool> AsRef<[u8]> for OwnedArray<MUTABLE> {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.start, self.length) }
+    }
+}
+
+impl AsMut<[u8]> for OwnedArray<true> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        unsafe { slice::from_raw_parts_mut(self.start, self.length) }
+    }
+}
+
+pub struct MasterThreadRequestStatus<T> {
+    status: AtomicUsize,
+    result: Option<Result<T>>,
+}
+
+impl<T: Copy> MasterThreadRequestStatus<T> {
+    pub const WAITING: usize = 0;
+    pub const FINISHED: usize = 1;
+
+    pub fn new() -> Self {
+        Self {
+            status: AtomicUsize::new(Self::WAITING),
+            result: None,
+        }
+    }
+    pub fn set(&self, status: usize) {
+        assert!(status == Self::WAITING || status == Self::FINISHED);
+        self.status
+            .store(status, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> usize {
+        self.status.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub async fn result(&self) -> Result<T> {
+        while self.get() == Self::WAITING {
+            yield_now().await;
+        }
+        assert!(self.get() == Self::FINISHED);
+        self.result.unwrap()
+    }
+}

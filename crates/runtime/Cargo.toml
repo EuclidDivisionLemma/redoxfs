@@ -1,8 +1,0 @@
-[package]
-name = "runtime"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-redox_syscall.workspace = true
-errno = "0.3.15"

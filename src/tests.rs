@@ -188,8 +188,11 @@ async fn create_minimal_l2_htree(
         .tx(async |tx| {
             let mut parent = tx.read_tree(parent_ptr).await.unwrap();
 
+            let mut fsctx = FsCtx;
             let child1_block_data = BlockData::new(
-                unsafe { tx.allocate(&mut FsCtx, BlockMeta::default()) }.unwrap(),
+                unsafe { tx.allocate(&mut fsctx, BlockMeta::default()) }
+                    .await
+                    .unwrap(),
                 Node::new(
                     Node::MODE_FILE,
                     parent.data().uid(),
@@ -205,16 +208,16 @@ async fn create_minimal_l2_htree(
 
             let mut dir_list = BlockData::<DirList>::empty(BlockAddr::default()).unwrap();
             dir_list.data_mut().append(&child1_dir_entry);
-            let dir_ptr = tx.sync_block(&mut parent, dir_list).unwrap();
+            let dir_ptr = tx.sync_block(&mut parent, dir_list).await.unwrap();
 
             let mut l1 = BlockData::<HTreeNode<DirList>>::empty(BlockAddr::default()).unwrap();
             l1.data_mut().ptrs[0] = HTreePtr::new(child1_htree_hash, dir_ptr);
-            let l1_ptr = tx.sync_block(&mut parent, l1).unwrap();
+            let l1_ptr = tx.sync_block(&mut parent, l1).await.unwrap();
 
             let mut l2 =
                 BlockData::<HTreeNode<HTreeNode<DirList>>>::empty(BlockAddr::default()).unwrap();
             l2.data_mut().ptrs[0] = HTreePtr::new(child1_htree_hash, l1_ptr);
-            let l2_ptr = tx.sync_block(&mut parent, l2).unwrap();
+            let l2_ptr = tx.sync_block(&mut parent, l2).await.unwrap();
             let l2_ptr = unsafe { l2_ptr.cast() };
 
             level_data_mut(&mut parent)?.level0[0] = BlockPtr::marker(2);
