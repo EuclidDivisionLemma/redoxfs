@@ -1,6 +1,7 @@
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::{fmt, mem, ops, slice};
 use endian_num::Le;
+use runtime::THREAD_ID;
 
 use crate::{BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, BlockPtr, BlockTrait, Node, TreePtr};
 
@@ -56,6 +57,10 @@ impl Allocator {
     /// Find a free block of the given level, mark it as "used", and return its address.
     /// Returns [`None`] if there are no free blocks with this level.
     pub fn allocate(&mut self, meta: BlockMeta) -> Option<BlockAddr> {
+        assert!(
+            THREAD_ID.get() == usize::MAX,
+            "Only Master thread can perform allocations"
+        );
         // First, find the lowest level with a free block
         let mut free_opt = None;
         {
@@ -93,6 +98,10 @@ impl Allocator {
     ///
     /// Note that [`BlockAddr`] encodes the blocks location _and_ level.
     pub fn allocate_exact(&mut self, exact_addr: BlockAddr) -> Option<BlockAddr> {
+        assert!(
+            THREAD_ID.get() == usize::MAX,
+            "Only Master thread can perform allocations"
+        );
         // This function only supports level 0 right now
         assert_eq!(exact_addr.level().0, 0);
         let exact_index = exact_addr.index();
@@ -127,6 +136,10 @@ impl Allocator {
 
     /// Deallocate the given block, marking it "free" so that it can be re-used later.
     pub fn deallocate(&mut self, addr: BlockAddr) {
+        assert!(
+            THREAD_ID.get() == usize::MAX,
+            "Only Master thread can perform deallocations"
+        );
         // When we deallocate, we check if block we're deallocating has a free sibling.
         // If it does, we join the two to create one free block in the next (higher) level.
         //

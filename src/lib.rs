@@ -26,7 +26,7 @@ pub static IS_UMT: AtomicUsize = AtomicUsize::new(0);
 
 use alloc::sync::Arc;
 use concurrent_queue::ConcurrentQueue;
-use runtime::{ShardRequest, ShardRequestQueue, ShardResponse, ShardResponseQueue};
+use runtime::{ShardRequest, ShardRequestQueue};
 
 pub use self::allocator::{ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, ReleaseList};
 #[cfg(feature = "std")]

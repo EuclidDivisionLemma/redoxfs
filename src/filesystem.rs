@@ -1,20 +1,25 @@
-use core::ops::Div;
+use core::{
+    ops::{Add, Div},
+    sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize},
+};
 
 use aes::Aes128;
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
     vec,
 };
+use concurrent_queue::ConcurrentQueue;
 use runtime::{
-    GLOBAL_SHARD_REQUEST_QUEUE, GLOBAL_SHARD_RESPONSE_QUEUE, PRIVATE_SHARD_RESPONSE_QUEUE, Shard,
-    ShardRequest, ShardRequestKind, ShardResponseKind, THREAD_ID, THREADS_READY,
+    MasterThreadRequestStatus, NUM_SHARDS, OwnedArray, Shard, ShardRequest, ShardRequestKind,
+    ShardRequestQueue, THREAD_ID, THREADS_READY,
 };
 use smol::future::yield_now;
 use syscall::{
     EIO,
     error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result},
 };
-use xts_mode::{Xts128, get_tweak_default};
+use xts_mode::Xts128;
 
 #[cfg(feature = "std")]
 use crate::{AllocEntry, AllocList, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
@@ -22,6 +27,9 @@ use crate::{
     Allocator, BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, HEADER_RING, Header,
     RECORD_SIZE, Transaction,
 };
+
+pub static GLOBAL_REQUEST_QUEUE: ConcurrentQueue<MasterThreadRequest> =
+    ConcurrentQueue::unbounded();
 
 fn compress_cache() -> Vec<u8> {
     vec![0; lz4_flex::block::get_maximum_output_size(RECORD_SIZE as usize)]
@@ -39,6 +47,7 @@ pub struct FileSystem<D: Disk> {
     pub(crate) compress_cache: Vec<u8>,
     pub node_usages: BTreeMap<u32, u64>,
     disk_size: u64,
+    request_queues: Vec<ShardRequestQueue>,
 }
 
 impl<D: Disk> FileSystem<D> {
@@ -108,6 +117,9 @@ impl<D: Disk> FileSystem<D> {
                 compress_cache: compress_cache(),
                 node_usages: BTreeMap::new(),
                 disk_size: size,
+                request_queues: Vec::from_fn(*NUM_SHARDS.get().unwrap_or(&0), |_| {
+                    Arc::new(ConcurrentQueue::unbounded())
+                }),
             };
 
             unsafe { fs.reset_allocator().await? };
@@ -133,6 +145,10 @@ impl<D: Disk> FileSystem<D> {
         Self::create_reserved(disk, password_opt, &[], ctime, ctime_nsec).await
     }
 
+    pub fn request_queues(&self) -> Vec<ShardRequestQueue> {
+        self.request_queues.clone()
+    }
+
     pub fn clone(&mut self) -> Self {
         Self {
             disk: self.disk.clone(),
@@ -142,6 +158,7 @@ impl<D: Disk> FileSystem<D> {
             compress_cache: self.compress_cache.clone(),
             node_usages: self.node_usages.clone(),
             disk_size: self.disk_size.clone(),
+            request_queues: self.request_queues.clone(),
         }
     }
 
@@ -209,6 +226,7 @@ impl<D: Disk> FileSystem<D> {
             compress_cache: compress_cache(),
             node_usages: BTreeMap::new(),
             disk_size: size,
+            request_queues: Vec::new(),
         };
 
         // Write header generation zero
@@ -341,80 +359,179 @@ impl<D: Disk> FileSystem<D> {
         self.block
     }
 
-    pub async unsafe fn read_at(&mut self, block_addr: u64, num_bytes: usize) -> Result<Vec<u8>> {
+    pub async unsafe fn read_at(&mut self, block_addr: u64, buf: &mut [u8]) -> Result<()> {
         if !THREADS_READY.load(core::sync::atomic::Ordering::SeqCst) {
-            let mut buffer = Vec::with_capacity(num_bytes);
-            buffer.resize(num_bytes, 0);
-            let num_written =
-                unsafe { self.disk.read_at(block_addr, buffer.as_mut_slice()).await? };
-            if num_written != num_bytes {
+            let num_written = unsafe { self.disk.read_at(block_addr, buf).await? };
+            if num_written != buf.len() {
                 return Err(Error::new(EIO));
             } else {
-                return Ok(buffer);
+                return Ok(());
             }
         }
-
-        let req = ShardRequest::prepare(
-            THREAD_ID.get(),
-            ShardRequestKind::Read(block_addr, num_bytes),
-        );
-        let id = req.id();
-        GLOBAL_SHARD_REQUEST_QUEUE
-            .push(req)
-            .map_err(|_| ())
-            .unwrap();
-
-        loop {
-            match PRIVATE_SHARD_RESPONSE_QUEUE.with(|e| e.get().unwrap().pop()) {
-                Ok(v) => {
-                    assert!(v.recipient == THREAD_ID.get() && v.id == id);
-                    let ShardResponseKind::Read(v) = v.response else {
-                        unreachable!()
-                    };
-                    return v;
-                }
-                Err(concurrent_queue::PopError::Closed) => unreachable!(),
-                Err(concurrent_queue::PopError::Empty) => {
-                    yield_now().await;
-                    continue;
-                }
+        let boundary = block_addr.next_multiple_of(4);
+        if block_addr + (buf.len() as u64).div_ceil(BLOCK_SIZE) <= boundary {
+            let owned_array = OwnedArray::from_mut_slice(buf);
+            let target_thread_id = target_thread_id(block_addr, *NUM_SHARDS.get().unwrap());
+            let counter = Arc::new(AtomicIsize::new(0));
+            self.request_queues[target_thread_id]
+                .push(ShardRequest {
+                    requestor: THREAD_ID.get(),
+                    counter: counter.clone(),
+                    request: ShardRequestKind::Read(block_addr, owned_array),
+                })
+                .map_err(|_| ())
+                .unwrap();
+            while counter.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+                yield_now().await;
             }
+            let value = counter.load(core::sync::atomic::Ordering::Relaxed);
+            if value < 0 {
+                return Err(Error::new(EIO));
+            }
+            return Ok(());
         }
+        let start_block = block_addr;
+        let end_block = block_addr.add((buf.len() as u64).div_ceil(BLOCK_SIZE));
+        let mut curr = start_block;
+
+        let counter = Arc::new(AtomicIsize::new(0));
+        let mut num_splits = 0;
+        let mut owned_array = OwnedArray::new(buf.len());
+        while curr < end_block {
+            let num_bytes = core::cmp::min(
+                (curr.next_multiple_of(4) - curr) * BLOCK_SIZE,
+                start_block.add(buf.len() as u64) - (curr * BLOCK_SIZE),
+            );
+            let target_thread_id = target_thread_id(curr, num_splits);
+            self.request_queues[target_thread_id]
+                .push(ShardRequest {
+                    requestor: THREAD_ID.get(),
+                    counter: counter.clone(),
+                    request: ShardRequestKind::Read(curr, unsafe {
+                        owned_array.get_part_mut((curr - start_block) as usize, num_bytes as usize)
+                    }),
+                })
+                .map_err(|_| ())
+                .unwrap();
+            num_splits += 1;
+            curr += num_bytes.div_ceil(BLOCK_SIZE);
+            yield_now().await;
+        }
+
+        while {
+            let val = counter.load(core::sync::atomic::Ordering::Relaxed);
+            val != num_splits as isize && val >= 0
+        } {
+            yield_now().await;
+        }
+        let val = counter.load(core::sync::atomic::Ordering::Relaxed);
+        if val < 0 {
+            core::mem::forget(owned_array);
+            return Err(Error::new(EIO));
+        }
+        assert!(val == num_splits as isize);
+        core::mem::forget(owned_array);
+        Ok(())
     }
 
-    pub async unsafe fn write_at(&mut self, block_addr: u64, buf: &[u8]) -> Result<usize> {
+    pub async unsafe fn write_at(&mut self, block_addr: u64, buf: &[u8]) -> Result<()> {
         if !THREADS_READY.load(core::sync::atomic::Ordering::SeqCst) {
-            return unsafe { self.disk.write_at(block_addr, buf).await };
+            let num_bytes = unsafe { self.disk.write_at(block_addr, buf).await? };
+            if num_bytes != buf.len() {
+                return Err(Error::new(EIO));
+            }
+            return Ok(());
         }
-        let req = ShardRequest::prepare(
-            THREAD_ID.get(),
-            ShardRequestKind::Write(block_addr, buf.to_vec()),
-        );
-        let id = req.id();
-        GLOBAL_SHARD_REQUEST_QUEUE
-            .push(req)
+        let owned_array = OwnedArray::<false>::from_slice(buf);
+        let num_bytes = buf.len();
+        let boundary = block_addr.next_multiple_of(4);
+        if block_addr + (num_bytes as u64).div_ceil(BLOCK_SIZE) <= boundary {
+            let target_thread_id = target_thread_id(block_addr, *NUM_SHARDS.get().unwrap());
+            let counter = Arc::new(AtomicIsize::new(0));
+            self.request_queues[target_thread_id]
+                .push(ShardRequest {
+                    requestor: THREAD_ID.get(),
+                    counter: counter.clone(),
+                    request: ShardRequestKind::Write(block_addr, owned_array),
+                })
+                .map_err(|_| ())
+                .unwrap();
+            while counter.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+                yield_now().await;
+            }
+            let value = counter.load(core::sync::atomic::Ordering::Relaxed);
+            if value < 0 {
+                return Err(Error::new(EIO));
+            }
+            return Ok(());
+        }
+        let start_block = block_addr;
+        let end_block = block_addr.add((num_bytes as u64).div_ceil(BLOCK_SIZE));
+        let mut curr = start_block;
+
+        let counter = Arc::new(AtomicIsize::new(0));
+        let mut num_splits = 0;
+        let owned_array = OwnedArray::<false>::new(num_bytes);
+        while curr < end_block {
+            let num_bytes = core::cmp::min(
+                (curr.next_multiple_of(4) - curr) * BLOCK_SIZE,
+                start_block.add(num_bytes as u64) - (curr * BLOCK_SIZE),
+            );
+            let target_thread_id = target_thread_id(curr, num_splits);
+            self.request_queues[target_thread_id]
+                .push(ShardRequest {
+                    requestor: THREAD_ID.get(),
+                    counter: counter.clone(),
+                    request: ShardRequestKind::Write(
+                        curr,
+                        owned_array.get_part((curr - start_block) as usize, num_bytes as usize),
+                    ),
+                })
+                .map_err(|_| ())
+                .unwrap();
+            num_splits += 1;
+            curr += num_bytes.div_ceil(BLOCK_SIZE);
+            yield_now().await;
+        }
+
+        while {
+            let val = counter.load(core::sync::atomic::Ordering::Relaxed);
+            val != num_splits as isize && val >= 0
+        } {
+            yield_now().await;
+        }
+        let val = counter.load(core::sync::atomic::Ordering::Relaxed);
+        if val < 0 {
+            core::mem::forget(owned_array);
+            return Err(Error::new(EIO));
+        }
+        assert!(val == num_splits as isize);
+        core::mem::forget(owned_array);
+        Ok(())
+    }
+
+    pub async fn write_header(&mut self, generation: u64, header: Header) -> Result<()> {
+        if THREAD_ID.get() == usize::MAX {
+            let gen_block = generation % HEADER_RING;
+            unsafe {
+                self.disk
+                    .write_at(self.reserved_blocks() + gen_block, &header)
+                    .await?;
+            }
+            return Ok(());
+        }
+        let status = Arc::new(MasterThreadRequestStatus::<()>::new());
+        GLOBAL_REQUEST_QUEUE
+            .push(MasterThreadRequest::UpdateHeader(
+                header,
+                generation,
+                status.clone(),
+            ))
             .map_err(|_| ())
             .unwrap();
 
-        loop {
-            match PRIVATE_SHARD_RESPONSE_QUEUE.with(|e| e.get().unwrap().pop()) {
-                Ok(v) => {
-                    assert!(v.recipient == THREAD_ID.get() && v.id == id);
-                    let ShardResponseKind::Write(v) = v.response else {
-                        unreachable!()
-                    };
-                    return v;
-                }
-                Err(concurrent_queue::PopError::Closed) => unreachable!(),
-                Err(concurrent_queue::PopError::Empty) => {
-                    yield_now().await;
-                    continue;
-                }
-            }
-        }
+        status.result().await
     }
-
-    pub async fn write_at_batched(&mut self) {}
 }
 
 pub struct ShardedFileSystemIter<D: Disk> {
@@ -428,35 +545,20 @@ impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.current == self.num_shards {
-            assert!(self.fs.allocator().free() == 0);
             return None;
         }
 
-        let current = self.current;
         self.current += 1;
-        let start = self.fs.reserved_blocks() + HEADER_RING + 4;
-        let end = self.fs.disk.size().unwrap().div_ceil(BLOCK_SIZE);
-        let this_shard_blocks = (start + current as u64 * 4..end).step_by(self.num_shards * 4);
-        let mut allocator = Allocator::default();
-        this_shard_blocks.map(|e| e..e + 4).for_each(|blocks| {
-            for i in blocks {
-                if let Some(e) = unsafe {
-                    self.fs
-                        .allocator_mut()
-                        .allocate_exact(BlockAddr::new(i, BlockMeta::default()))
-                } {
-                    allocator.deallocate(e);
-                }
-            }
-        });
+
         Some(FileSystem::<D> {
             disk: self.fs.disk.clone(),
             block: self.fs.block,
             header: self.fs.header,
-            allocator,
+            allocator: Allocator::default(),
             compress_cache: Vec::new(),
             node_usages: BTreeMap::new(),
             disk_size: self.fs.disk_size,
+            request_queues: self.fs.request_queues.clone(),
         })
     }
 }
@@ -521,4 +623,15 @@ pub mod encryption {
     pub fn get_opt() -> Option<&'static Xts128<Aes128>> {
         ENCRYPTION_KEY.get()
     }
+}
+
+pub enum MasterThreadRequest {
+    UpdateHeader(Header, u64, Arc<MasterThreadRequestStatus<()>>),
+    AllocateBlocks {
+        exact_addr: Option<BlockAddr>,
+        meta: BlockMeta,
+        status: Arc<MasterThreadRequestStatus<BlockAddr>>,
+    },
+    DeallocateBlocks(Option<BlockAddr>, Arc<MasterThreadRequestStatus<bool>>),
+    SyncAlloc(bool, Arc<MasterThreadRequestStatus<bool>>),
 }
