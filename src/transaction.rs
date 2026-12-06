@@ -7,10 +7,8 @@ use core::{
     cmp::min,
     mem,
     ops::{Deref, DerefMut},
-    sync::atomic::AtomicBool,
 };
 use runtime::{MasterThreadRequestStatus, THREAD_ID};
-use smol::future::yield_now;
 use syscall::error::{
     EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ERANGE, Error, Result,
 };
@@ -18,8 +16,8 @@ use syscall::error::{
 use crate::{
     ALLOC_GC_THRESHOLD, ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, BlockAddr, BlockData,
     BlockLevel, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH, DirEntry, DirList, Disk,
-    FileSystem, HEADER_RING, Header, Node, NodeFlags, NodeLevel, NodeLevelData, RecordRaw,
-    ReleaseList, TreeData, TreePtr,
+    FileSystem, Header, Node, NodeFlags, NodeLevel, NodeLevelData, RecordRaw, ReleaseList,
+    TreeData, TreePtr,
     filesystem::{GLOBAL_REQUEST_QUEUE, MasterThreadRequest, encryption},
     htree::{self, HTreeHash, HTreeNode, HTreePtr},
 };
@@ -126,7 +124,6 @@ impl<'a, D: Disk> Transaction<'a, D> {
         }
         let status = Arc::new(MasterThreadRequestStatus::<BlockAddr>::new());
         let req = MasterThreadRequest::AllocateBlocks {
-            exact_addr: None,
             meta,
             status: status.clone(),
         };
@@ -139,7 +136,17 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
     /// Deallocate the given block.
     /// - unsafe because order must be done carefully and changes must be flushed to disk
-    pub(crate) unsafe fn deallocate(&mut self, ctx: &mut dyn AllocCtx, addr: BlockAddr) {
+    pub(crate) async unsafe fn deallocate(&mut self, ctx: &mut dyn AllocCtx, addr: BlockAddr) {
+        if THREAD_ID.get() != usize::MAX {
+            let status = Arc::new(MasterThreadRequestStatus::<()>::new());
+            GLOBAL_REQUEST_QUEUE
+                .push(MasterThreadRequest::DeallocateBlocks(addr, status.clone()))
+                .map_err(|_| ())
+                .unwrap();
+            let _ = status.result().await.expect("Deallocation cannot fail");
+            ctx.deallocate(addr);
+            return;
+        }
         //TODO: should we use some sort of not-null abstraction?
         assert!(!addr.is_null());
 
@@ -168,13 +175,13 @@ impl<'a, D: Disk> Transaction<'a, D> {
         ctx.deallocate(addr);
     }
 
-    unsafe fn deallocate_block<T: BlockTrait>(
+    async unsafe fn deallocate_block<T: BlockTrait>(
         &mut self,
         ctx: &mut dyn AllocCtx,
         ptr: BlockPtr<T>,
     ) -> bool {
         if !ptr.is_null() {
-            unsafe { self.deallocate(ctx, ptr.addr()) };
+            unsafe { self.deallocate(ctx, ptr.addr()).await };
             true
         } else {
             false
@@ -294,6 +301,14 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
     /// Write all changes cached in this [`Transaction`] to disk.
     pub async fn sync(&mut self, force_squash: bool) -> Result<bool> {
+        if THREAD_ID.get() != usize::MAX {
+            let status = Arc::new(MasterThreadRequestStatus::<bool>::new());
+            GLOBAL_REQUEST_QUEUE
+                .push(MasterThreadRequest::SyncAlloc(force_squash, status.clone()))
+                .map_err(|_| ())
+                .unwrap();
+            return status.result().await;
+        }
         // Make sure alloc is synced
         self.sync_allocator(force_squash).await?;
 
@@ -474,7 +489,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         // prevent re-use before a new header is written
         if !old_addr.is_null() {
             unsafe {
-                self.deallocate(ctx, old_addr);
+                self.deallocate(ctx, old_addr).await;
             }
         }
         // Write new block
@@ -636,10 +651,12 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         // Clear the value in the tree, but do not deallocate the node block, as that should already
         // have been done at the node level. The inner tree nodes can be deallocated if they are empty.
+        let mut fsctx = FsCtx;
+
         l0.data_mut().set_branch_full(i0, false);
         l0.data_mut().ptrs[i0] = BlockPtr::default();
         let l0_ptr = if l0.data().tree_list_is_empty() {
-            unsafe { self.deallocate(&mut FsCtx, l0.addr()) };
+            unsafe { self.deallocate(&mut fsctx, l0.addr()).await };
             BlockPtr::default()
         } else {
             self.sync_block(&mut FsCtx, l0).await?
@@ -648,16 +665,16 @@ impl<'a, D: Disk> Transaction<'a, D> {
         l1.data_mut().set_branch_full(i1, false);
         l1.data_mut().ptrs[i1] = l0_ptr;
         let l1_ptr = if l1.data().tree_list_is_empty() {
-            unsafe { self.deallocate(&mut FsCtx, l1.addr()) };
+            unsafe { self.deallocate(&mut fsctx, l1.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block(&mut FsCtx, l1).await?
+            self.sync_block(&mut fsctx, l1).await?
         };
 
         l2.data_mut().set_branch_full(i2, false);
         l2.data_mut().ptrs[i2] = l1_ptr;
         let l2_ptr = if l2.data().tree_list_is_empty() {
-            unsafe { self.deallocate(&mut FsCtx, l2.addr()) };
+            unsafe { self.deallocate(&mut fsctx, l2.addr()).await };
             BlockPtr::default()
         } else {
             self.sync_block(&mut FsCtx, l2).await?
@@ -666,10 +683,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
         l3.data_mut().set_branch_full(i3, false);
         l3.data_mut().ptrs[i3] = l2_ptr;
         let l3_ptr = if l3.data().tree_list_is_empty() {
-            unsafe { self.deallocate(&mut FsCtx, l3.addr()) };
+            unsafe { self.deallocate(&mut fsctx, l3.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block(&mut FsCtx, l3).await?
+            self.sync_block(&mut fsctx, l3).await?
         };
 
         self.header.tree = l3_ptr;
@@ -1201,7 +1218,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             // Dealocate the htree_root only if it was a real root node in the H-tree
             if htree_levels > 0 {
                 unsafe {
-                    self.deallocate(&mut parent, htree_root.addr());
+                    self.deallocate(&mut parent, htree_root.addr()).await;
                 }
                 let record_byte_size = parent.data().record_level().bytes();
                 let size = parent.data().size() - record_byte_size;
@@ -1315,7 +1332,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             if empty {
                 // Deallocate this release list block
                 unsafe {
-                    self.deallocate(&mut FsCtx, release.addr());
+                    self.deallocate(&mut FsCtx, release.addr()).await;
                 }
                 // Skip this block in the list
                 update_prev = Some(release.data().prev);
@@ -1375,7 +1392,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             self.truncate_node_inner(&mut node, 0).await?;
             self.remove_tree(node.ptr()).await?;
             unsafe {
-                self.deallocate(&mut FsCtx, node_addr);
+                self.deallocate(&mut FsCtx, node_addr).await;
             }
         }
         Ok(())
@@ -1426,7 +1443,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 } else {
                     // The entry needs to be removed from the parent_htree_noce
                     parent_htree_node.ptrs[entry_idx] = HTreePtr::default();
-                    unsafe { self.deallocate(parent_dir_node, dir_list.addr()) };
+                    unsafe { self.deallocate(parent_dir_node, dir_list.addr()).await };
                     let size = parent_dir_node.data().size() - record_byte_size;
                     parent_dir_node.data_mut().set_size(size);
                 }
@@ -1467,7 +1484,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 } else {
                     // The htree_node is now empty, so remove it
                     parent_htree_node.ptrs[entry_idx] = HTreePtr::default();
-                    unsafe { self.deallocate(parent_dir_node, htree_node.addr()) };
+                    unsafe { self.deallocate(parent_dir_node, htree_node.addr()).await };
                     let size = parent_dir_node.data().size() - record_byte_size;
                     parent_dir_node.data_mut().set_size(size);
                 }
@@ -1618,16 +1635,17 @@ impl<'a, D: Disk> Transaction<'a, D> {
             match NodeLevel::new(record_offset).ok_or(Error::new(ERANGE))? {
                 NodeLevel::L0(i0) => {
                     let ptr = level_data_mut(node)?.level0[i0].clear();
-                    self.deallocate_block(node, ptr);
+                    self.deallocate_block(node, ptr).await;
                 }
                 NodeLevel::L1(i1, i0) => {
                     let mut l0 = self
                         .read_block_or_empty(level_data(node)?.level1[i1])
                         .await?;
-                    self.deallocate_block(node, l0.data_mut().ptrs[i0].clear());
+                    self.deallocate_block(node, l0.data_mut().ptrs[i0].clear())
+                        .await;
                     if l0.data().is_empty() {
                         let ptr = level_data_mut(node)?.level1[i1].clear();
-                        self.deallocate_block(node, ptr);
+                        self.deallocate_block(node, ptr).await;
                     } else {
                         level_data_mut(node)?.level1[i1] = self.sync_block(node, l0).await?;
                     }
@@ -1637,15 +1655,17 @@ impl<'a, D: Disk> Transaction<'a, D> {
                         .read_block_or_empty(level_data(node)?.level2[i2])
                         .await?;
                     let mut l0 = self.read_block_or_empty(l1.data().ptrs[i1]).await?;
-                    self.deallocate_block(node, l0.data_mut().ptrs[i0].clear());
+                    self.deallocate_block(node, l0.data_mut().ptrs[i0].clear())
+                        .await;
                     if l0.data().is_empty() {
-                        self.deallocate_block(node, l1.data_mut().ptrs[i1].clear());
+                        self.deallocate_block(node, l1.data_mut().ptrs[i1].clear())
+                            .await;
                     } else {
                         l1.data_mut().ptrs[i1] = self.sync_block(node, l0).await?;
                     }
                     if l1.data().is_empty() {
                         let ptr = level_data_mut(node)?.level2[i2].clear();
-                        self.deallocate_block(node, ptr);
+                        self.deallocate_block(node, ptr).await;
                     } else {
                         level_data_mut(node)?.level2[i2] = self.sync_block(node, l1).await?;
                     }
@@ -1656,20 +1676,23 @@ impl<'a, D: Disk> Transaction<'a, D> {
                         .await?;
                     let mut l1 = self.read_block_or_empty(l2.data().ptrs[i2]).await?;
                     let mut l0 = self.read_block_or_empty(l1.data().ptrs[i1]).await?;
-                    self.deallocate_block(node, l0.data_mut().ptrs[i0].clear());
+                    self.deallocate_block(node, l0.data_mut().ptrs[i0].clear())
+                        .await;
                     if l0.data().is_empty() {
-                        self.deallocate_block(node, l1.data_mut().ptrs[i1].clear());
+                        self.deallocate_block(node, l1.data_mut().ptrs[i1].clear())
+                            .await;
                     } else {
                         l1.data_mut().ptrs[i1] = self.sync_block(node, l0).await?;
                     }
                     if l1.data().is_empty() {
-                        self.deallocate_block(node, l2.data_mut().ptrs[i2].clear());
+                        self.deallocate_block(node, l2.data_mut().ptrs[i2].clear())
+                            .await;
                     } else {
                         l2.data_mut().ptrs[i2] = self.sync_block(node, l1).await?;
                     }
                     if l2.data().is_empty() {
                         let ptr = level_data_mut(node)?.level3[i3].clear();
-                        self.deallocate_block(node, ptr);
+                        self.deallocate_block(node, ptr).await;
                     } else {
                         level_data_mut(node)?.level3[i3] = self.sync_block(node, l2).await?;
                     }
@@ -1681,25 +1704,29 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     let mut l2 = self.read_block_or_empty(l3.data().ptrs[i3]).await?;
                     let mut l1 = self.read_block_or_empty(l2.data().ptrs[i2]).await?;
                     let mut l0 = self.read_block_or_empty(l1.data().ptrs[i1]).await?;
-                    self.deallocate_block(node, l0.data_mut().ptrs[i0].clear());
+                    self.deallocate_block(node, l0.data_mut().ptrs[i0].clear())
+                        .await;
                     if l0.data().is_empty() {
-                        self.deallocate_block(node, l1.data_mut().ptrs[i1].clear());
+                        self.deallocate_block(node, l1.data_mut().ptrs[i1].clear())
+                            .await;
                     } else {
                         l1.data_mut().ptrs[i1] = self.sync_block(node, l0).await?;
                     }
                     if l1.data().is_empty() {
-                        self.deallocate_block(node, l2.data_mut().ptrs[i2].clear());
+                        self.deallocate_block(node, l2.data_mut().ptrs[i2].clear())
+                            .await;
                     } else {
                         l2.data_mut().ptrs[i2] = self.sync_block(node, l1).await?;
                     }
                     if l2.data().is_empty() {
-                        self.deallocate_block(node, l3.data_mut().ptrs[i3].clear());
+                        self.deallocate_block(node, l3.data_mut().ptrs[i3].clear())
+                            .await;
                     } else {
                         l3.data_mut().ptrs[i3] = self.sync_block(node, l2).await?;
                     }
                     if l3.data().is_empty() {
                         let ptr = level_data_mut(node)?.level4[i4].clear();
-                        self.deallocate_block(node, ptr);
+                        self.deallocate_block(node, ptr).await;
                     } else {
                         level_data_mut(node)?.level4[i4] = self.sync_block(node, l3).await?;
                     }
@@ -2033,7 +2060,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 // Deallocate old record
                 if !old_addr.is_null() {
                     unsafe {
-                        self.deallocate(node, old_addr);
+                        self.deallocate(node, old_addr).await;
                     }
                 }
             }

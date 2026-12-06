@@ -1,11 +1,11 @@
 use core::{
     ops::{Add, Div},
-    sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize},
+    sync::atomic::AtomicIsize,
 };
 
 use aes::Aes128;
 use alloc::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::Arc,
     vec,
 };
@@ -107,6 +107,10 @@ impl<D: Disk> FileSystem<D> {
                     None
                 }
             };
+            let _ = cipher_opt.and_then(|e| {
+                encryption::init(e);
+                Option::<Xts128<Aes128>>::None
+            });
             let size = disk.size().unwrap().div_ceil(BLOCK_SIZE);
 
             let mut fs = FileSystem {
@@ -632,10 +636,11 @@ pub mod encryption {
 pub enum MasterThreadRequest {
     UpdateHeader(Header, u64, Arc<MasterThreadRequestStatus<()>>),
     AllocateBlocks {
-        exact_addr: Option<BlockAddr>,
         meta: BlockMeta,
         status: Arc<MasterThreadRequestStatus<BlockAddr>>,
     },
-    DeallocateBlocks(Option<BlockAddr>, Arc<MasterThreadRequestStatus<bool>>),
+    DeallocateBlocks(BlockAddr, Arc<MasterThreadRequestStatus<()>>),
     SyncAlloc(bool, Arc<MasterThreadRequestStatus<bool>>),
 }
+
+unsafe impl Send for MasterThreadRequest {}

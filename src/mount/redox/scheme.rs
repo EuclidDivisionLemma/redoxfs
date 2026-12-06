@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloc::borrow::Cow;
+use alloc::sync::Arc;
+use dashmap::DashMap;
 use libredox::Fd;
 use pollster::block_on;
 use redox_path::RedoxReference;
@@ -43,6 +45,9 @@ enum Handle<D: Disk + Send + 'static> {
     ResourceExternal((String, PhantomData<D>)),
     SchemeRoot,
 }
+
+unsafe impl<D: Disk + Send + 'static> Send for Handle<D> {}
+unsafe impl<D: Disk + Send + 'static> Sync for Handle<D> {}
 
 enum ResolveResult<'a, T> {
     Normal(T),
@@ -137,13 +142,13 @@ pub struct FileScheme<'sock, D: Disk + Send + 'static> {
     mounted_path: String,
     pub(crate) fs: Sharded<FileSystem<D>>,
     next_id: AtomicUsize,
-    handles: BTreeMap<usize, Handle<D>>,
     fmap: super::resource::Fmaps,
 
     // Map of file id to other scheme's file descriptor.
     other_scheme_fd_map: BTreeMap<u32, Fd>,
 
     proc_creds_capability: Fd,
+    handles: Arc<DashMap<usize, Handle<D>>>,
 }
 
 impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
@@ -158,7 +163,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             mounted_path,
             fs,
             next_id: AtomicUsize::new(1),
-            handles: BTreeMap::new(),
+            handles: Arc::new(DashMap::new()),
             fmap: BTreeMap::new(),
             other_scheme_fd_map: BTreeMap::new(),
             proc_creds_capability: {
@@ -178,7 +183,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             fs,
             proc_creds_capability: Fd::new(self.proc_creds_capability.raw()),
             next_id: Default::default(),
-            handles: Default::default(),
+            handles: self.handles.clone(),
             fmap: Default::default(),
             other_scheme_fd_map: Default::default(),
         }
@@ -1044,8 +1049,10 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
         let ref_path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
-        let handle = self.handles.get(&dirfd).ok_or(Error::new(EBADF))?;
-        let path_to_open = handle
+        let path_to_open = self
+            .handles
+            .get(&dirfd)
+            .ok_or(Error::new(EBADF))?
             .with_resource(async |file| {
                 let path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
                 Ok::<RedoxReference, Error>(if path.is_relative() {
@@ -1070,8 +1077,10 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
     ) -> Result<()> {
         let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
         let ref_path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
-        let handle = self.handles.get(&dirfd).ok_or(Error::new(EBADF))?;
-        let path = handle
+        let path = self
+            .handles
+            .get(&dirfd)
+            .ok_or(Error::new(EBADF))?
             .with_resource(async |file| {
                 let path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
                 Ok::<RedoxReference, Error>(if path.is_relative() {
@@ -1230,7 +1239,10 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
         {
             Ok(v) => Ok(v),
             Err(Error { errno: EXDEV }) => {
-                let Some(Handle::ResourceExternal((path, _))) = handle else {
+                let Some(v) = self.handles.get(&id) else {
+                    unreachable!()
+                };
+                let Handle::ResourceExternal((path, _)) = &*v else {
                     unreachable!()
                 };
                 return Ok(writer.write(path.as_bytes()).map_err(|_| Error::new(EIO))?);
@@ -1269,8 +1281,10 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
     }
 
     async fn frename(&mut self, id: usize, url: &str, ctx: &CallerCtx) -> Result<usize> {
-        let handle = self.handles.get(&id).ok_or(Error::new(EBADF))?;
-        let old_path = handle
+        let old_path = self
+            .handles
+            .get(&id)
+            .ok_or(Error::new(EBADF))?
             .with_resource(async |file| <OpaqueResource as Resource<D>>::path(file).to_string())
             .await?;
 
@@ -1477,7 +1491,7 @@ impl<'sock, D: Disk + Send + 'static> SchemeSync for FileScheme<'sock, D> {
     fn on_close(&mut self, id: usize) {
         // println!("Close {}", id);
 
-        let Some(file) = self.handles.remove(&id) else {
+        let Some((_, file)) = self.handles.remove(&id) else {
             return;
         };
         let future = file.with_resource(async |file| {

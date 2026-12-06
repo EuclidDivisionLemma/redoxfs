@@ -5,13 +5,13 @@
 //! Created: 26 November 2026
 
 #![feature(fn_traits)]
+#![feature(unsafe_cell_access)]
 
 pub mod hw;
 mod runner;
 
 use std::{
-    alloc::{Layout, alloc},
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, UnsafeCell},
     ops::{Deref, DerefMut},
     slice,
     sync::{
@@ -24,7 +24,7 @@ use concurrent_queue::ConcurrentQueue;
 use futures_lite::future::yield_now;
 pub use runner::{Receiver, Runtime, Sender};
 
-use syscall::{EBUSY, Error, error::Result};
+use syscall::error::Result;
 
 use crate::hw::Bitset;
 
@@ -206,7 +206,7 @@ impl AsMut<[u8]> for OwnedArray<true> {
 
 pub struct MasterThreadRequestStatus<T> {
     status: AtomicUsize,
-    result: Option<Result<T>>,
+    result: UnsafeCell<Option<Result<T>>>,
 }
 
 impl<T: Copy> MasterThreadRequestStatus<T> {
@@ -216,24 +216,31 @@ impl<T: Copy> MasterThreadRequestStatus<T> {
     pub fn new() -> Self {
         Self {
             status: AtomicUsize::new(Self::WAITING),
-            result: None,
+            result: UnsafeCell::new(None),
         }
-    }
-    pub fn set(&self, status: usize) {
-        assert!(status == Self::WAITING || status == Self::FINISHED);
-        self.status
-            .store(status, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn get(&self) -> usize {
         self.status.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn finish(&self, result: Result<T>) {
+        assert!(THREAD_ID.get() == usize::MAX);
+        // the first assert guarantees that we are the exclusive mutator
+        // since only 2 threads are allowed to access it
+        assert!(unsafe { self.result.as_mut_unchecked().replace(result).is_none() });
+        self.status
+            .store(Self::FINISHED, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub async fn result(&self) -> Result<T> {
+        assert!(THREAD_ID.get() != usize::MAX);
         while self.get() == Self::WAITING {
             yield_now().await;
         }
         assert!(self.get() == Self::FINISHED);
-        self.result.unwrap()
+        // the first assert guarantees that we are the exclusive accessor
+        // since only 2 threads are allowed to access it
+        unsafe { self.result.as_ref_unchecked().unwrap() }
     }
 }

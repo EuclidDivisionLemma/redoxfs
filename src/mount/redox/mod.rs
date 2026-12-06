@@ -1,23 +1,24 @@
 use alloc::sync::Arc;
 use concurrent_queue::ConcurrentQueue;
-use core::{cell::RefCell, ops::Add, sync::atomic::AtomicBool};
+use core::{cell::RefCell, sync::atomic::AtomicBool};
+use dashmap::DashMap;
 use futures_lite::future::yield_now;
 use redox_scheme::{
     Request, RequestKind, Response, SignalBehavior, Socket,
     scheme::{SchemeAsync, SchemeState, SchemeSync},
 };
 use runtime::{
-    NUM_SHARDS, PRIVATE_SHARD_REQUEST_QUEUE, Runtime, Shard, ShardRequest, ShardRequestKind,
-    ShardRequestQueue, Sharded, THREAD_ID, THREADS_READY,
+    NUM_SHARDS, PRIVATE_SHARD_REQUEST_QUEUE, Runtime, Shard, ShardRequestKind, ShardRequestQueue,
+    Sharded, THREAD_ID, THREADS_READY,
 };
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use syscall::{EIO, Error, Result};
+use syscall::{EAGAIN, EIO, ENOSPC, Error, Result};
 
 use crate::{
-    BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, FileSystem, IS_UMT,
-    filesystem::{GLOBAL_REQUEST_QUEUE, target_thread_id},
+    Disk, FileSystem, IS_UMT,
+    filesystem::{GLOBAL_REQUEST_QUEUE, MasterThreadRequest},
 };
 
 use self::scheme::FileScheme;
@@ -93,6 +94,7 @@ fn thread_main<D: Disk + Send + 'static>(
                     unreachable!("Unbounded queue can't run out of space");
                 }
             }
+            yield_now().await;
         }
     };
 
@@ -164,10 +166,10 @@ fn thread_main<D: Disk + Send + 'static>(
 async fn handle<D: Disk + Send + 'static>(
     mut shutdown: impl FnMut(),
     socket: &Socket,
-    _state: &mut SchemeState,
+    scheme: &mut FileScheme<'_, D>,
 ) -> Result<()> {
     let mut shutdown = async || -> Result<()> {
-        while IS_UMT.load(Ordering::Relaxed) != 0 {
+        while IS_UMT.load(Ordering::Relaxed) == 0 {
             yield_now().await;
         }
         shutdown();
@@ -177,12 +179,15 @@ async fn handle<D: Disk + Send + 'static>(
 
     let put_requests = async || -> Result<()> {
         while IS_UMT.load(Ordering::Relaxed) == 0 {
-            match socket.next_request(SignalBehavior::Restart)? {
-                None => break,
-                Some(req) => {
+            match socket.next_request(SignalBehavior::Restart) {
+                Ok(Some(req)) => {
                     SCHEME_REQUEST_QUEUE.push(req).unwrap();
                 }
+                Ok(None) => unreachable!(),
+                Err(e) if e.errno == EAGAIN => (),
+                Err(e) => Err(e)?,
             };
+            yield_now().await;
         }
         // wait for workers to consume pending requests
         while !SCHEME_REQUEST_QUEUE.is_empty() {
@@ -192,14 +197,56 @@ async fn handle<D: Disk + Send + 'static>(
         Ok(())
     };
 
+    let pull_responses = async || -> Result<()> {
+        loop {
+            match SCHEME_RESPONSE_QUEUE.pop() {
+                Ok(v) => assert!({ socket.write_response(v, SignalBehavior::Restart)? }),
+                Err(concurrent_queue::PopError::Closed) => unreachable!(),
+                Err(concurrent_queue::PopError::Empty) => {
+                    if ALL_THREADS_SHUTDOWN.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+            yield_now().await;
+        }
+        assert!(SCHEME_RESPONSE_QUEUE.close());
+        Ok(())
+    };
+
+    let mut handle_requests = async || -> Result<()> {
+        loop {
+            match GLOBAL_REQUEST_QUEUE.pop() {
+                Ok(req) => handle_req(req, scheme.fs.get_mut()).await,
+                Err(concurrent_queue::PopError::Closed) => unreachable!(),
+                Err(concurrent_queue::PopError::Empty) => {
+                    if ALL_THREADS_SHUTDOWN.load(Ordering::Relaxed) {
+                        break;
+                    } else {
+                        yield_now().await;
+                    }
+                }
+            }
+            yield_now().await;
+        }
+        Ok(())
+    };
+
     let executor = smol::LocalExecutor::new();
 
     let jh0 = executor.spawn(put_requests());
     let jh1 = executor.spawn(shutdown());
+    let jh2 = executor.spawn(pull_responses());
+    let jh3 = executor.spawn(handle_requests());
 
-    jh0.await?;
-    jh1.await?;
-
+    let f = async || -> Result<()> {
+        jh1.await?;
+        jh0.await?;
+        jh2.await?;
+        jh3.await?;
+        Ok(())
+    };
+    executor.run(f()).await?;
     Ok(())
 }
 
@@ -231,40 +278,80 @@ where
     let mut runtime = Runtime::<FileScheme<D>>::new(filesystem.request_queues(), hw_info);
 
     let mountpoint = mountpoint.as_ref();
-    let socket = Socket::create()?;
+    let socket = Socket::nonblock()?;
 
     let scheme_name = format!("{}", mountpoint.display());
     let mounted_path = format!("/scheme/{}", mountpoint.display());
-
-    let mut state = SchemeState::new();
 
     let master_fs = Sharded::new(filesystem.clone());
 
     let mut shards = filesystem.shards(num_shards).map(|e| Sharded::new(e));
 
-    let mut scheme = RefCell::new(FileScheme::new(
-        scheme_name,
-        mounted_path.clone(),
-        master_fs,
-    )?);
-    let shards = shards
-        .map(|e| scheme.borrow().new_additional(e))
-        .collect::<Vec<_>>();
+    let mut scheme = FileScheme::new(scheme_name, mounted_path.clone(), master_fs)?;
+    let shards = shards.map(|e| scheme.new_additional(e)).collect::<Vec<_>>();
     runtime.set_shards(shards);
 
     redox_scheme::scheme::register_async_scheme(
         &socket,
         &format!("{}", mountpoint.display()),
-        &mut *scheme.borrow_mut(),
+        &mut scheme,
     )?;
     let res = callback(Path::new(&mounted_path));
     runtime.start_threads(thread_main);
     THREADS_READY.store(true, Ordering::SeqCst);
-
-    futures_lite::future::block_on(handle::<D>(|| runtime.end_threads(), &socket, &mut state))?;
+    futures_lite::future::block_on(handle::<D>(|| runtime.end_threads(), &socket, &mut scheme))?;
 
     // Cleanup on unmount
-    futures_lite::future::block_on(scheme.borrow_mut().fs.cleanup())?;
+    futures_lite::future::block_on(scheme.fs.cleanup())?;
 
     Ok(res)
+}
+
+async fn handle_req<D: Disk>(req: MasterThreadRequest, fs: &mut FileSystem<D>) {
+    match req {
+        MasterThreadRequest::UpdateHeader(header, generation, status) => {
+            status.finish(fs.write_header(generation, header).await);
+        }
+        MasterThreadRequest::AllocateBlocks { meta, status } => {
+            status.finish(unsafe { fs.allocator_mut().allocate(meta).ok_or(Error::new(ENOSPC)) })
+        }
+        MasterThreadRequest::DeallocateBlocks(block_addr, status) => status.finish(unsafe {
+            fs.allocator_mut().deallocate(block_addr);
+            Ok(())
+        }),
+        MasterThreadRequest::SyncAlloc(force_squash, status) => {
+            status.finish(fs.tx(async |tx| tx.sync(force_squash).await).await);
+        }
+    }
+}
+
+async fn h() {
+    let f1 = async || {
+        for i in 0..100 {
+            yield_now().await;
+            println!("f1");
+        }
+    };
+    let f2 = async || {
+        for i in 0..100 {
+            yield_now().await;
+            println!("f2");
+        }
+    };
+    let f3 = async || {
+        for i in 0..100 {
+            yield_now().await;
+            println!("f3");
+        }
+    };
+    let ex = smol::LocalExecutor::new();
+    let t0 = ex.spawn(f1());
+    let t1 = ex.spawn(f3());
+    let t2 = ex.spawn(f2());
+    ex.run(async {
+        t0.await;
+        t1.await;
+        t2.await;
+    })
+    .await;
 }

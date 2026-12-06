@@ -172,7 +172,6 @@ mod os {
 
     use std::{collections::HashMap, fs::File, io::Read, slice};
 
-    use libredox::pthread_self;
     use syscall::CpuSet;
 
     use crate::hw::HwInfo;
