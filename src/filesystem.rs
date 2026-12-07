@@ -368,6 +368,7 @@ impl<D: Disk> FileSystem<D> {
     }
 
     pub async unsafe fn read_at(&mut self, block_addr: u64, buf: &mut [u8]) -> Result<()> {
+        assert!(buf.len() != 0);
         if !THREADS_READY.load(core::sync::atomic::Ordering::SeqCst) {
             let num_written = unsafe { self.disk.read_at(block_addr, buf).await? };
             if num_written != buf.len() {
@@ -376,10 +377,17 @@ impl<D: Disk> FileSystem<D> {
                 return Ok(());
             }
         }
-        let boundary = block_addr.next_multiple_of(4);
+        let boundary = (block_addr + 1).next_multiple_of(4);
         if block_addr + (buf.len() as u64).div_ceil(BLOCK_SIZE) <= boundary {
             let owned_array = OwnedArray::from_mut_slice(buf);
-            let target_thread_id = target_thread_id(block_addr, *NUM_SHARDS.get().unwrap());
+            let target_thread_id = target_thread_id(block_addr);
+            if target_thread_id == THREAD_ID.get() {
+                let result = unsafe { self.disk.read_at(block_addr, buf).await? };
+                if result != buf.len() {
+                    return Err(Error::new(EIO));
+                }
+                return Ok(());
+            }
             let counter = Arc::new(AtomicIsize::new(0));
             self.request_queues[target_thread_id]
                 .push(ShardRequest {
@@ -401,22 +409,25 @@ impl<D: Disk> FileSystem<D> {
         let start_block = block_addr;
         let end_block = block_addr.add((buf.len() as u64).div_ceil(BLOCK_SIZE));
         let mut curr = start_block;
-
         let counter = Arc::new(AtomicIsize::new(0));
         let mut num_splits = 0;
         let mut owned_array = OwnedArray::new(buf.len());
         while curr < end_block {
             let num_bytes = core::cmp::min(
-                (curr.next_multiple_of(4) - curr) * BLOCK_SIZE,
-                start_block.add(buf.len() as u64) - (curr * BLOCK_SIZE),
+                ((curr + 1).next_multiple_of(4) - curr) * BLOCK_SIZE,
+                (start_block * BLOCK_SIZE).add(buf.len() as u64) - (curr * BLOCK_SIZE),
             );
-            let target_thread_id = target_thread_id(curr, num_splits);
+            let target_thread_id = target_thread_id(curr);
+
             self.request_queues[target_thread_id]
                 .push(ShardRequest {
                     requestor: THREAD_ID.get(),
                     counter: counter.clone(),
                     request: ShardRequestKind::Read(curr, unsafe {
-                        owned_array.get_part_mut((curr - start_block) as usize, num_bytes as usize)
+                        owned_array.get_part_mut(
+                            ((curr - start_block) * BLOCK_SIZE) as usize,
+                            num_bytes as usize,
+                        )
                     }),
                 })
                 .map_err(|_| ())
@@ -437,7 +448,6 @@ impl<D: Disk> FileSystem<D> {
             core::mem::forget(owned_array);
             return Err(Error::new(EIO));
         }
-        assert!(val == num_splits as isize);
         core::mem::forget(owned_array);
         Ok(())
     }
@@ -452,9 +462,9 @@ impl<D: Disk> FileSystem<D> {
         }
         let owned_array = OwnedArray::<false>::from_slice(buf);
         let num_bytes = buf.len();
-        let boundary = block_addr.next_multiple_of(4);
+        let boundary = (block_addr + 1).next_multiple_of(4);
         if block_addr + (num_bytes as u64).div_ceil(BLOCK_SIZE) <= boundary {
-            let target_thread_id = target_thread_id(block_addr, *NUM_SHARDS.get().unwrap());
+            let target_thread_id = target_thread_id(block_addr);
             let counter = Arc::new(AtomicIsize::new(0));
             self.request_queues[target_thread_id]
                 .push(ShardRequest {
@@ -482,17 +492,20 @@ impl<D: Disk> FileSystem<D> {
         let owned_array = OwnedArray::<false>::new(num_bytes);
         while curr < end_block {
             let num_bytes = core::cmp::min(
-                (curr.next_multiple_of(4) - curr) * BLOCK_SIZE,
-                start_block.add(num_bytes as u64) - (curr * BLOCK_SIZE),
+                ((curr + 1).next_multiple_of(4) - curr) * BLOCK_SIZE,
+                (start_block * BLOCK_SIZE).add(num_bytes as u64) - (curr * BLOCK_SIZE),
             );
-            let target_thread_id = target_thread_id(curr, num_splits);
+            let target_thread_id = target_thread_id(curr);
             self.request_queues[target_thread_id]
                 .push(ShardRequest {
                     requestor: THREAD_ID.get(),
                     counter: counter.clone(),
                     request: ShardRequestKind::Write(
                         curr,
-                        owned_array.get_part((curr - start_block) as usize, num_bytes as usize),
+                        owned_array.get_part(
+                            ((curr - start_block) * BLOCK_SIZE) as usize,
+                            num_bytes as usize,
+                        ),
                     ),
                 })
                 .map_err(|_| ())
@@ -581,8 +594,8 @@ impl<D: Disk + Send> Shard for FileSystem<D> {
     }
 }
 
-pub fn target_thread_id(key: u64, num_shards: usize) -> usize {
-    key.div(4).rem_euclid(num_shards as u64) as usize
+pub fn target_thread_id(key: u64) -> usize {
+    key.div(4).rem_euclid(*NUM_SHARDS.get().unwrap() as u64) as usize
 }
 
 pub mod encryption {

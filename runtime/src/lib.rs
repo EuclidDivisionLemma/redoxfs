@@ -12,7 +12,7 @@ mod runner;
 
 use std::{
     cell::{Cell, OnceCell, UnsafeCell},
-    ops::{Deref, DerefMut},
+    ops::{Add, Deref, DerefMut, Mul, Rem},
     slice,
     sync::{
         Arc, OnceLock,
@@ -182,13 +182,6 @@ impl OwnedArray<true> {
             length: slice.len(),
             capacity: slice.len(),
         }
-    }
-}
-
-impl<const MUTABLE: bool> Drop for OwnedArray<MUTABLE> {
-    fn drop(&mut self) {
-        assert!(!self.carved, "Attempt to drop carved slice");
-        let _ = unsafe { Vec::from_raw_parts(self.start, self.length, self.capacity) };
     }
 }
 

@@ -75,6 +75,7 @@ concurrent-queue = "2.5.0"
 smol = "2.0.2"
 priority-queue = "2.7.0"
 dashmap = "6.2.1"
+async-lock = "3.5.0"
 
 [features]
 default = ["std", "log", "fuse"]

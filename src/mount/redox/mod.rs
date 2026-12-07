@@ -1,7 +1,5 @@
-use alloc::sync::Arc;
 use concurrent_queue::ConcurrentQueue;
 use core::{cell::RefCell, sync::atomic::AtomicBool};
-use dashmap::DashMap;
 use futures_lite::future::yield_now;
 use redox_scheme::{
     Request, RequestKind, Response, SignalBehavior, Socket,
@@ -32,7 +30,7 @@ pub static SCHEME_REQUEST_QUEUE: ConcurrentQueue<Request> = ConcurrentQueue::unb
 pub static SCHEME_RESPONSE_QUEUE: ConcurrentQueue<Response> = ConcurrentQueue::unbounded();
 
 fn thread_main<D: Disk + Send + 'static>(
-    scheme: FileScheme<D>,
+    mut scheme: FileScheme<D>,
     thread_id: usize,
     shard_requests: ShardRequestQueue,
 ) {
@@ -42,8 +40,7 @@ fn thread_main<D: Disk + Send + 'static>(
     // normally this isn't okay. but since none of the current scheme calls make use of `SchemeState`,
     // it should be fine.
     let mut scheme_state = SchemeState::new();
-    let scheme = RefCell::new(scheme);
-
+    let mut disk = scheme.fs.disk.clone();
     let handle_tasks = async {
         loop {
             let request = match SCHEME_REQUEST_QUEUE.pop() {
@@ -55,23 +52,19 @@ fn thread_main<D: Disk + Send + 'static>(
                 }
             };
             let response = match request.kind() {
-                RequestKind::Call(call) => {
-                    call.handle_async(&mut *scheme.borrow_mut(), &mut scheme_state)
-                        .await
-                }
+                RequestKind::Call(call) => call.handle_async(&mut scheme, &mut scheme_state).await,
                 RequestKind::SendFd(send_fd_request) => {
-                    let result = scheme.borrow_mut().on_sendfd(&send_fd_request);
+                    let result = scheme.on_sendfd(&send_fd_request);
                     Response::new(result, send_fd_request)
                 }
                 RequestKind::OnClose { id } => {
-                    scheme.borrow_mut().on_close(id);
+                    scheme.on_close(id);
                     scheme_state.on_close(id);
                     yield_now().await;
                     continue;
                 }
                 RequestKind::OnDetach { id, pid } => {
-                    let Ok(inode) =
-                        <FileScheme<D> as SchemeAsync>::inode(&mut *scheme.borrow_mut(), id).await
+                    let Ok(inode) = <FileScheme<D> as SchemeAsync>::inode(&mut scheme, id).await
                     else {
                         log::warn!("RequestKind::OnDetach with invalid `id`");
                         continue;
@@ -98,25 +91,18 @@ fn thread_main<D: Disk + Send + 'static>(
         }
     };
 
-    let handle_shard_requests = async || {
+    let mut handle_shard_requests = async || {
         while IS_UMT.load(Ordering::Relaxed) == 0 {
-            let mut req = PRIVATE_SHARD_REQUEST_QUEUE.with(|e| e.get().unwrap().pop());
-            match &mut req {
+            let req = PRIVATE_SHARD_REQUEST_QUEUE.with(|e| e.get().unwrap().pop());
+            match req {
                 Ok(v) => {
                     if v.counter.load(Ordering::Relaxed) < 0 {
                         continue;
                     }
 
-                    match &mut v.request {
-                        ShardRequestKind::Read(block, buf) => {
-                            match unsafe {
-                                scheme
-                                    .borrow_mut()
-                                    .fs
-                                    .disk
-                                    .read_at(*block, buf.as_mut())
-                                    .await
-                            } {
+                    match v.request {
+                        ShardRequestKind::Read(block, mut buf) => {
+                            match unsafe { disk.read_at(block, buf.as_mut()).await } {
                                 Ok(num_bytes) => {
                                     if num_bytes == buf.as_ref().len() {
                                         v.counter.fetch_add(1, Ordering::Relaxed);
@@ -127,16 +113,10 @@ fn thread_main<D: Disk + Send + 'static>(
                                 }
                                 Err(e) => v.counter.store(-e.errno as isize, Ordering::Relaxed),
                             };
+                            core::mem::forget(buf);
                         }
                         ShardRequestKind::Write(block_addr, buf) => {
-                            let result = unsafe {
-                                scheme
-                                    .borrow_mut()
-                                    .fs
-                                    .disk
-                                    .write_at(*block_addr, buf.as_ref())
-                                    .await
-                            };
+                            let result = unsafe { disk.write_at(block_addr, buf.as_ref()).await };
                             match result {
                                 Ok(num_bytes) => {
                                     if num_bytes == buf.as_ref().len() {
@@ -147,6 +127,7 @@ fn thread_main<D: Disk + Send + 'static>(
                                 }
                                 Err(e) => v.counter.store(-e.errno as isize, Ordering::Relaxed),
                             }
+                            core::mem::forget(buf);
                         }
                     };
                 }
@@ -323,35 +304,4 @@ async fn handle_req<D: Disk>(req: MasterThreadRequest, fs: &mut FileSystem<D>) {
             status.finish(fs.tx(async |tx| tx.sync(force_squash).await).await);
         }
     }
-}
-
-async fn h() {
-    let f1 = async || {
-        for i in 0..100 {
-            yield_now().await;
-            println!("f1");
-        }
-    };
-    let f2 = async || {
-        for i in 0..100 {
-            yield_now().await;
-            println!("f2");
-        }
-    };
-    let f3 = async || {
-        for i in 0..100 {
-            yield_now().await;
-            println!("f3");
-        }
-    };
-    let ex = smol::LocalExecutor::new();
-    let t0 = ex.spawn(f1());
-    let t1 = ex.spawn(f3());
-    let t2 = ex.spawn(f2());
-    ex.run(async {
-        t0.await;
-        t1.await;
-        t2.await;
-    })
-    .await;
 }

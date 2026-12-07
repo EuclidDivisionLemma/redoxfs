@@ -1,3 +1,4 @@
+use core::cell::Cell;
 use std::slice;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,44 +27,46 @@ pub trait Resource<D: Disk> {
 
     fn uid(&self) -> u32;
 
-    fn set_path(&mut self, path: &str);
+    async fn set_path(&self, path: &str);
 
-    fn read(
-        &mut self,
+    async fn path(&self) -> async_lock::RwLockReadGuard<'_, String>;
+
+    async fn read(
+        &self,
         fmaps: &mut Fmaps,
         buf: &mut [u8],
         offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<usize>;
 
-    fn write(
-        &mut self,
+    async fn write(
+        &self,
         fmaps: &mut Fmaps,
         buf: &[u8],
         offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<usize>;
 
-    fn fsize(&mut self, tx: &mut Transaction<D>) -> Result<u64>;
+    fn fsize(&self, tx: &mut Transaction<'_, D>) -> Result<u64>;
 
-    fn fmap(
-        &mut self,
+    async fn fmap(
+        &self,
         fmaps: &mut Fmaps,
         flags: MapFlags,
         size: usize,
         offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<usize>;
 
-    fn funmap(
-        &mut self,
+    async fn funmap(
+        &self,
         fmaps: &mut Fmaps,
         offset: u64,
         size: usize,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<()>;
 
-    fn fchmod(&mut self, mode: u16, tx: &mut Transaction<D>) -> Result<()> {
+    async fn fchmod(&self, mode: u16, tx: &mut Transaction<'_, D>) -> Result<()> {
         let mut node = block_on(tx.read_tree(self.node_ptr()))?;
 
         if node.data().uid() == self.uid() || self.uid() == 0 {
@@ -80,7 +83,7 @@ pub trait Resource<D: Disk> {
         }
     }
 
-    fn fchown(&mut self, uid: u32, gid: u32, tx: &mut Transaction<D>) -> Result<()> {
+    async fn fchown(&self, uid: u32, gid: u32, tx: &mut Transaction<'_, D>) -> Result<()> {
         let mut node = block_on(tx.read_tree(self.node_ptr()))?;
 
         let old_uid = node.data().uid();
@@ -112,16 +115,9 @@ pub trait Resource<D: Disk> {
         }
     }
 
-    fn fcntl(&mut self, cmd: usize, arg: usize) -> Result<usize>;
+    async fn fcntl(&self, cmd: usize, arg: usize) -> Result<usize>;
 
-    fn path(&self) -> &str;
-
-    fn redox_path(&self) -> redox_path::RedoxReference<'_> {
-        // SAFETY: paths already stored is assumed to be valid
-        unsafe { redox_path::RedoxReference::new_unchecked(self.path()) }
-    }
-
-    fn stat(&self, stat: &mut Stat, tx: &mut Transaction<D>) -> Result<()> {
+    async fn stat(&self, stat: &mut Stat, tx: &mut Transaction<'_, D>) -> Result<()> {
         let node = block_on(tx.read_tree(self.node_ptr()))?;
 
         let ctime = node.data().ctime();
@@ -149,17 +145,17 @@ pub trait Resource<D: Disk> {
         Ok(())
     }
 
-    fn sync(&mut self, fmaps: &mut Fmaps, tx: &mut Transaction<D>) -> Result<()>;
+    async fn sync(&self, fmaps: &mut Fmaps, tx: &mut Transaction<'_, D>) -> Result<()>;
 
-    fn truncate(&mut self, len: u64, tx: &mut Transaction<D>) -> Result<()>;
+    async fn truncate(&self, len: u64, tx: &mut Transaction<'_, D>) -> Result<()>;
 
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()>;
+    async fn utimens(&self, times: &[TimeSpec], tx: &mut Transaction<'_, D>) -> Result<()>;
 
-    fn getdents<'buf>(
-        &mut self,
+    async fn getdents<'buf>(
+        &self,
         buf: DirentBuf<&'buf mut [u8]>,
         opaque_offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<DirentBuf<&'buf mut [u8]>>;
 }
 
@@ -169,7 +165,7 @@ pub struct Entry {
 }
 
 pub struct DirResource {
-    path: String,
+    path: async_lock::RwLock<String>,
     parent_ptr_opt: Option<TreePtr<Node>>,
     node_ptr: TreePtr<Node>,
     data: Option<Vec<Entry>>,
@@ -185,7 +181,7 @@ impl DirResource {
         uid: u32,
     ) -> DirResource {
         DirResource {
-            path,
+            path: async_lock::RwLock::new(path),
             parent_ptr_opt,
             node_ptr,
             data,
@@ -207,71 +203,63 @@ impl<D: Disk> Resource<D> for DirResource {
         self.uid
     }
 
-    fn set_path(&mut self, path: &str) {
-        self.path = path.to_string();
-    }
-
-    fn read(
-        &mut self,
+    async fn read(
+        &self,
         _fmaps: &mut Fmaps,
         _buf: &mut [u8],
         _offset: u64,
-        _tx: &mut Transaction<D>,
+        _tx: &mut Transaction<'_, D>,
     ) -> Result<usize> {
         Err(Error::new(EISDIR))
     }
 
-    fn write(
-        &mut self,
+    async fn write(
+        &self,
         _fmaps: &mut Fmaps,
         _buf: &[u8],
         _offset: u64,
-        _tx: &mut Transaction<D>,
+        _tx: &mut Transaction<'_, D>,
     ) -> Result<usize> {
         Err(Error::new(EBADF))
     }
 
-    fn fsize(&mut self, _tx: &mut Transaction<D>) -> Result<u64> {
+    fn fsize(&self, _tx: &mut Transaction<'_, D>) -> Result<u64> {
         Ok(self.data.as_ref().ok_or(Error::new(EBADF))?.len() as u64)
     }
 
-    fn fmap(
-        &mut self,
+    async fn fmap(
+        &self,
         _fmaps: &mut Fmaps,
         _flags: MapFlags,
         _size: usize,
         _offset: u64,
-        _tx: &mut Transaction<D>,
+        _tx: &mut Transaction<'_, D>,
     ) -> Result<usize> {
         Err(Error::new(EBADF))
     }
-    fn funmap(
-        &mut self,
+    async fn funmap(
+        &self,
         _fmaps: &mut Fmaps,
         _offset: u64,
         _size: usize,
-        _tx: &mut Transaction<D>,
+        _tx: &mut Transaction<'_, D>,
     ) -> Result<()> {
         Err(Error::new(EBADF))
     }
 
-    fn fcntl(&mut self, _cmd: usize, _arg: usize) -> Result<usize> {
+    async fn fcntl(&self, _cmd: usize, _arg: usize) -> Result<usize> {
         Err(Error::new(EBADF))
     }
 
-    fn path(&self) -> &str {
-        &self.path
-    }
-
-    fn sync(&mut self, _fmaps: &mut Fmaps, _tx: &mut Transaction<D>) -> Result<()> {
+    async fn sync(&self, _fmaps: &mut Fmaps, _tx: &mut Transaction<'_, D>) -> Result<()> {
         Err(Error::new(EBADF))
     }
 
-    fn truncate(&mut self, _len: u64, _tx: &mut Transaction<D>) -> Result<()> {
+    async fn truncate(&self, _len: u64, _tx: &mut Transaction<'_, D>) -> Result<()> {
         Err(Error::new(EBADF))
     }
 
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()> {
+    async fn utimens(&self, times: &[TimeSpec], tx: &mut Transaction<'_, D>) -> Result<()> {
         let mut node = block_on(tx.read_tree(self.node_ptr))?;
 
         if node.data().uid() == self.uid || self.uid == 0 {
@@ -302,11 +290,11 @@ impl<D: Disk> Resource<D> for DirResource {
         }
     }
 
-    fn getdents<'buf>(
-        &mut self,
+    async fn getdents<'buf>(
+        &self,
         mut buf: DirentBuf<&'buf mut [u8]>,
         opaque_offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<DirentBuf<&'buf mut [u8]>> {
         match &self.data {
             Some(data) => {
@@ -343,6 +331,14 @@ impl<D: Disk> Resource<D> for DirResource {
             None => Err(Error::new(EBADF)),
         }
     }
+
+    async fn path(&self) -> async_lock::RwLockReadGuard<'_, String> {
+        self.path.read().await
+    }
+
+    async fn set_path(&self, path: &str) {
+        *self.path.write().await = path.to_string();
+    }
 }
 
 #[derive(Debug)]
@@ -360,7 +356,7 @@ impl Fmap {
         unaligned_size: usize,
         offset: u64,
         base: *mut u8,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<Self> {
         // Memory provided to fmap must be page aligned and sized
         let aligned_size = unaligned_size.next_multiple_of(syscall::PAGE_SIZE);
@@ -404,7 +400,7 @@ impl Fmap {
         base: *mut u8,
         offset: u64,
         size: usize,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<()> {
         if self.flags & PROT_WRITE == PROT_WRITE {
             let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -421,19 +417,19 @@ impl Fmap {
 }
 
 pub struct FileResource {
-    path: String,
+    path: async_lock::RwLock<String>,
     parent_ptr_opt: Option<TreePtr<Node>>,
     node_ptr: TreePtr<Node>,
-    flags: usize,
+    flags: Cell<usize>,
     uid: u32,
 }
 
+// todo: replace it with a thread-safe concurrent alternative
 #[derive(Debug)]
 pub struct FileMmapInfo {
     base: *mut u8,
     size: usize,
     pub ranges: RangeTree<Fmap>,
-    pub open_fds: usize,
     pub version: u64,
 }
 
@@ -445,13 +441,12 @@ impl FileMmapInfo {
             base: core::ptr::null_mut(),
             size: 0,
             ranges: RangeTree::new(),
-            open_fds: 0,
             version: 0,
         }
     }
 
     pub fn in_use(&self) -> bool {
-        self.open_fds > 0 || self.ranges.iter().any(|(_, fmap)| fmap.rc > 0)
+        self.ranges.iter().any(|(_, fmap)| fmap.rc > 0)
     }
 
     pub fn stale(&self) -> bool {
@@ -480,10 +475,10 @@ impl FileResource {
         uid: u32,
     ) -> FileResource {
         FileResource {
-            path,
+            path: async_lock::RwLock::new(path),
             parent_ptr_opt,
             node_ptr,
-            flags,
+            flags: Cell::new(flags),
             uid,
         }
     }
@@ -502,18 +497,14 @@ impl<D: Disk> Resource<D> for FileResource {
         self.uid
     }
 
-    fn set_path(&mut self, path: &str) {
-        self.path = path.to_string();
-    }
-
-    fn read(
-        &mut self,
+    async fn read(
+        &self,
         fmaps: &mut Fmaps,
         buf: &mut [u8],
         offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<usize> {
-        if self.flags & O_ACCMODE != O_RDWR && self.flags & O_ACCMODE != O_RDONLY {
+        if self.flags.get() & O_ACCMODE != O_RDWR && self.flags.get() & O_ACCMODE != O_RDONLY {
             return Err(Error::new(EBADF));
         }
         if let Some(fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
@@ -554,17 +545,17 @@ impl<D: Disk> Resource<D> for FileResource {
         ))
     }
 
-    fn write(
-        &mut self,
+    async fn write(
+        &self,
         fmaps: &mut Fmaps,
         buf: &[u8],
         offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<usize> {
-        if self.flags & O_ACCMODE != O_RDWR && self.flags & O_ACCMODE != O_WRONLY {
+        if self.flags.get() & O_ACCMODE != O_RDWR && self.flags.get() & O_ACCMODE != O_WRONLY {
             return Err(Error::new(EBADF));
         }
-        let effective_offset = if self.flags & O_APPEND == O_APPEND {
+        let effective_offset = if self.flags.get() & O_APPEND == O_APPEND {
             let node = block_on(tx.read_tree(self.node_ptr))?;
             node.data().size()
         } else {
@@ -583,21 +574,21 @@ impl<D: Disk> Resource<D> for FileResource {
         ))
     }
 
-    fn fsize(&mut self, tx: &mut Transaction<D>) -> Result<u64> {
+    fn fsize(&self, tx: &mut Transaction<'_, D>) -> Result<u64> {
         let node = block_on(tx.read_tree(self.node_ptr))?;
         Ok(node.data().size())
     }
 
-    fn fmap(
-        &mut self,
+    async fn fmap(
+        &self,
         fmaps: &mut Fmaps,
         flags: MapFlags,
         unaligned_size: usize,
         offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<usize> {
         //dbg!(&self.fmaps);
-        let accmode = self.flags & O_ACCMODE;
+        let accmode = self.flags.get() & O_ACCMODE;
         if flags.contains(PROT_READ) && !(accmode == O_RDWR || accmode == O_RDONLY) {
             return Err(Error::new(EBADF));
         }
@@ -687,12 +678,12 @@ impl<D: Disk> Resource<D> for FileResource {
         Ok(fmap_info.base as usize + offset as usize)
     }
 
-    fn funmap(
-        &mut self,
+    async fn funmap(
+        &self,
         fmaps: &mut Fmaps,
         offset: u64,
         size: usize,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<()> {
         let fmap_info = fmaps
             .get_mut(&self.node_ptr.id())
@@ -744,22 +735,19 @@ impl<D: Disk> Resource<D> for FileResource {
         Ok(())
     }
 
-    fn fcntl(&mut self, cmd: usize, arg: usize) -> Result<usize> {
+    async fn fcntl(&self, cmd: usize, arg: usize) -> Result<usize> {
         match cmd {
-            F_GETFL => Ok(self.flags),
+            F_GETFL => Ok(self.flags.get()),
             F_SETFL => {
-                self.flags = (self.flags & O_ACCMODE) | (arg & !O_ACCMODE);
+                self.flags
+                    .set((self.flags.get() & O_ACCMODE) | (arg & !O_ACCMODE));
                 Ok(0)
             }
             _ => Err(Error::new(EINVAL)),
         }
     }
 
-    fn path(&self) -> &str {
-        &self.path
-    }
-
-    fn sync(&mut self, fmaps: &mut Fmaps, tx: &mut Transaction<D>) -> Result<()> {
+    async fn sync(&self, fmaps: &mut Fmaps, tx: &mut Transaction<'_, D>) -> Result<()> {
         if let Some(fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
             for (range, fmap) in fmap_info.ranges.iter_mut() {
                 unsafe {
@@ -777,8 +765,8 @@ impl<D: Disk> Resource<D> for FileResource {
         Ok(())
     }
 
-    fn truncate(&mut self, len: u64, tx: &mut Transaction<D>) -> Result<()> {
-        if self.flags & O_ACCMODE == O_RDWR || self.flags & O_ACCMODE == O_WRONLY {
+    async fn truncate(&self, len: u64, tx: &mut Transaction<'_, D>) -> Result<()> {
+        if self.flags.get() & O_ACCMODE == O_RDWR || self.flags.get() & O_ACCMODE == O_WRONLY {
             let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             block_on(tx.truncate_node(self.node_ptr, len, mtime.as_secs(), mtime.subsec_nanos()))?;
             Ok(())
@@ -787,7 +775,7 @@ impl<D: Disk> Resource<D> for FileResource {
         }
     }
 
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()> {
+    async fn utimens(&self, times: &[TimeSpec], tx: &mut Transaction<'_, D>) -> Result<()> {
         let mut node = block_on(tx.read_tree(self.node_ptr))?;
 
         if node.data().uid() == self.uid || self.uid == 0 {
@@ -818,13 +806,21 @@ impl<D: Disk> Resource<D> for FileResource {
         }
     }
 
-    fn getdents<'buf>(
-        &mut self,
+    async fn getdents<'buf>(
+        &self,
         _buf: DirentBuf<&'buf mut [u8]>,
         _opaque_offset: u64,
-        _tx: &mut Transaction<D>,
+        _tx: &mut Transaction<'_, D>,
     ) -> Result<DirentBuf<&'buf mut [u8]>> {
         Err(Error::new(ENOTDIR))
+    }
+
+    async fn set_path(&self, path: &str) {
+        *self.path.write().await = path.to_string();
+    }
+
+    async fn path(&self) -> async_lock::RwLockReadGuard<'_, String> {
+        self.path.read().await
     }
 }
 
@@ -896,8 +892,8 @@ impl range_tree::Value for Fmap {
 macro_rules! for_both {
     ($e:ident, $c:ident, $($args:tt)*) => {
         match $e {
-            OpaqueResource::Dir(v) => <DirResource as Resource<D>>::$c(v, $($args)*),
-            OpaqueResource::File(v) => <FileResource as Resource<D>>::$c(v, $($args)*),
+            OpaqueResource::Dir(v) => <DirResource as Resource<D>>::$c(v, $($args)*).await,
+            OpaqueResource::File(v) => <FileResource as Resource<D>>::$c(v, $($args)*).await,
         }
     };
     ($e: ident, $c: ident) => {
@@ -905,99 +901,125 @@ macro_rules! for_both {
     };
 }
 
-pub enum OpaqueResource {
-    Dir(DirResource),
-    File(FileResource),
+pub enum OpaqueResource<'a> {
+    Dir(&'a DirResource),
+    File(&'a FileResource),
 }
 
-impl<D: Disk> Resource<D> for OpaqueResource {
+impl<'a, D: Disk> Resource<D> for OpaqueResource<'a> {
     fn parent_ptr_opt(&self) -> Option<TreePtr<Node>> {
-        for_both!(self, parent_ptr_opt)
+        match self {
+            OpaqueResource::Dir(dir_resource) => {
+                <DirResource as Resource<D>>::parent_ptr_opt(dir_resource)
+            }
+            OpaqueResource::File(file_resource) => {
+                <FileResource as Resource<D>>::parent_ptr_opt(file_resource)
+            }
+        }
     }
 
     fn node_ptr(&self) -> TreePtr<Node> {
-        for_both!(self, node_ptr)
+        match self {
+            OpaqueResource::Dir(dir_resource) => {
+                <DirResource as Resource<D>>::node_ptr(dir_resource)
+            }
+            OpaqueResource::File(file_resource) => {
+                <FileResource as Resource<D>>::node_ptr(file_resource)
+            }
+        }
     }
 
     fn uid(&self) -> u32 {
-        for_both!(self, uid)
+        match self {
+            OpaqueResource::Dir(dir_resource) => <DirResource as Resource<D>>::uid(dir_resource),
+            OpaqueResource::File(file_resource) => {
+                <FileResource as Resource<D>>::uid(file_resource)
+            }
+        }
     }
 
-    fn set_path(&mut self, path: &str) {
-        for_both!(self, set_path, path)
-    }
-
-    fn read(
-        &mut self,
+    async fn read(
+        &self,
         fmaps: &mut Fmaps,
         buf: &mut [u8],
         offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<usize> {
         for_both!(self, read, fmaps, buf, offset, tx)
     }
 
-    fn write(
-        &mut self,
+    async fn write(
+        &self,
         fmaps: &mut Fmaps,
         buf: &[u8],
         offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<usize> {
         for_both!(self, write, fmaps, buf, offset, tx)
     }
 
-    fn fsize(&mut self, tx: &mut Transaction<D>) -> Result<u64> {
-        for_both!(self, fsize, tx)
+    fn fsize(&self, tx: &mut Transaction<'_, D>) -> Result<u64> {
+        match self {
+            OpaqueResource::Dir(dir_resource) => {
+                <DirResource as Resource<D>>::fsize(dir_resource, tx)
+            }
+            OpaqueResource::File(file_resource) => {
+                <FileResource as Resource<D>>::fsize(file_resource, tx)
+            }
+        }
     }
 
-    fn fmap(
-        &mut self,
+    async fn fmap(
+        &self,
         fmaps: &mut Fmaps,
         flags: MapFlags,
         size: usize,
         offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<usize> {
         for_both!(self, fmap, fmaps, flags, size, offset, tx)
     }
 
-    fn funmap(
-        &mut self,
+    async fn funmap(
+        &self,
         fmaps: &mut Fmaps,
         offset: u64,
         size: usize,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<()> {
         for_both!(self, funmap, fmaps, offset, size, tx)
     }
 
-    fn fcntl(&mut self, cmd: usize, arg: usize) -> Result<usize> {
+    async fn fcntl(&self, cmd: usize, arg: usize) -> Result<usize> {
         for_both!(self, fcntl, cmd, arg)
     }
 
-    fn path(&self) -> &str {
-        for_both!(self, path)
-    }
-
-    fn sync(&mut self, fmaps: &mut Fmaps, tx: &mut Transaction<D>) -> Result<()> {
+    async fn sync(&self, fmaps: &mut Fmaps, tx: &mut Transaction<'_, D>) -> Result<()> {
         for_both!(self, sync, fmaps, tx)
     }
 
-    fn truncate(&mut self, len: u64, tx: &mut Transaction<D>) -> Result<()> {
+    async fn truncate(&self, len: u64, tx: &mut Transaction<'_, D>) -> Result<()> {
         for_both!(self, truncate, len, tx)
     }
 
-    fn utimens(&mut self, times: &[TimeSpec], tx: &mut Transaction<D>) -> Result<()> {
+    async fn utimens(&self, times: &[TimeSpec], tx: &mut Transaction<'_, D>) -> Result<()> {
         for_both!(self, utimens, times, tx)
     }
 
-    fn getdents<'buf>(
-        &mut self,
+    async fn getdents<'buf>(
+        &self,
         buf: DirentBuf<&'buf mut [u8]>,
         opaque_offset: u64,
-        tx: &mut Transaction<D>,
+        tx: &mut Transaction<'_, D>,
     ) -> Result<DirentBuf<&'buf mut [u8]>> {
         for_both!(self, getdents, buf, opaque_offset, tx)
+    }
+
+    async fn set_path(&self, path: &str) {
+        for_both!(self, set_path, path)
+    }
+
+    async fn path(&self) -> async_lock::RwLockReadGuard<'_, String> {
+        for_both!(self, path)
     }
 }
