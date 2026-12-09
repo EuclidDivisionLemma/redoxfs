@@ -4,7 +4,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloc::collections::BTreeMap;
 use libredox::call::MmapArgs;
-use pollster::block_on;
 use range_tree::RangeTree;
 
 use syscall::data::{Stat, TimeSpec};
@@ -47,7 +46,7 @@ pub trait Resource<D: Disk> {
         tx: &mut Transaction<'_, D>,
     ) -> Result<usize>;
 
-    fn fsize(&self, tx: &mut Transaction<'_, D>) -> Result<u64>;
+    async fn fsize(&self, tx: &mut Transaction<'_, D>) -> Result<u64>;
 
     async fn fmap(
         &self,
@@ -67,14 +66,14 @@ pub trait Resource<D: Disk> {
     ) -> Result<()>;
 
     async fn fchmod(&self, mode: u16, tx: &mut Transaction<'_, D>) -> Result<()> {
-        let mut node = block_on(tx.read_tree(self.node_ptr()))?;
+        let mut node = tx.read_tree(self.node_ptr()).await?;
 
         if node.data().uid() == self.uid() || self.uid() == 0 {
             let old_mode = node.data().mode();
             let new_mode = (old_mode & !MODE_PERM) | (mode & MODE_PERM);
             if old_mode != new_mode {
                 node.data_mut().set_mode(new_mode);
-                block_on(tx.sync_tree(node))?;
+                tx.sync_tree(node).await?;
             }
 
             Ok(())
@@ -84,7 +83,7 @@ pub trait Resource<D: Disk> {
     }
 
     async fn fchown(&self, uid: u32, gid: u32, tx: &mut Transaction<'_, D>) -> Result<()> {
-        let mut node = block_on(tx.read_tree(self.node_ptr()))?;
+        let mut node = tx.read_tree(self.node_ptr()).await?;
 
         let old_uid = node.data().uid();
         if old_uid == self.uid() || self.uid() == 0 {
@@ -106,7 +105,7 @@ pub trait Resource<D: Disk> {
             }
 
             if node_changed {
-                block_on(tx.sync_tree(node))?;
+                tx.sync_tree(node).await?;
             }
 
             Ok(())
@@ -118,7 +117,7 @@ pub trait Resource<D: Disk> {
     async fn fcntl(&self, cmd: usize, arg: usize) -> Result<usize>;
 
     async fn stat(&self, stat: &mut Stat, tx: &mut Transaction<'_, D>) -> Result<()> {
-        let node = block_on(tx.read_tree(self.node_ptr()))?;
+        let node = tx.read_tree(self.node_ptr()).await?;
 
         let ctime = node.data().ctime();
         let mtime = node.data().mtime();
@@ -223,7 +222,7 @@ impl<D: Disk> Resource<D> for DirResource {
         Err(Error::new(EBADF))
     }
 
-    fn fsize(&self, _tx: &mut Transaction<'_, D>) -> Result<u64> {
+    async fn fsize(&self, _tx: &mut Transaction<'_, D>) -> Result<u64> {
         Ok(self.data.as_ref().ok_or(Error::new(EBADF))?.len() as u64)
     }
 
@@ -260,7 +259,7 @@ impl<D: Disk> Resource<D> for DirResource {
     }
 
     async fn utimens(&self, times: &[TimeSpec], tx: &mut Transaction<'_, D>) -> Result<()> {
-        let mut node = block_on(tx.read_tree(self.node_ptr))?;
+        let mut node = tx.read_tree(self.node_ptr).await?;
 
         if node.data().uid() == self.uid || self.uid == 0 {
             if let &[atime, mtime] = times {
@@ -281,7 +280,7 @@ impl<D: Disk> Resource<D> for DirResource {
                 }
 
                 if node_changed {
-                    block_on(tx.sync_tree(node))?;
+                    tx.sync_tree(node).await?;
                 }
             }
             Ok(())
@@ -300,7 +299,7 @@ impl<D: Disk> Resource<D> for DirResource {
             Some(data) => {
                 let opaque_offset = opaque_offset as usize;
                 for (idx, entry) in data.iter().enumerate().skip(opaque_offset) {
-                    let child = match block_on(tx.read_tree(entry.node_ptr)) {
+                    let child = match tx.read_tree(entry.node_ptr).await {
                         Ok(r) => r,
                         Err(Error { errno: ENOENT }) => continue,
                         Err(err) => return Err(err),
@@ -350,7 +349,7 @@ pub struct Fmap {
 }
 
 impl Fmap {
-    pub unsafe fn new<D: Disk>(
+    pub async unsafe fn new<D: Disk>(
         node_ptr: TreePtr<Node>,
         flags: MapFlags,
         unaligned_size: usize,
@@ -369,13 +368,10 @@ impl Fmap {
 
         let buf = unsafe { slice::from_raw_parts_mut(address, unaligned_size) };
 
-        let count = match block_on(tx.read_node(
-            node_ptr,
-            offset,
-            buf,
-            atime.as_secs(),
-            atime.subsec_nanos(),
-        )) {
+        let count = match tx
+            .read_node(node_ptr, offset, buf, atime.as_secs(), atime.subsec_nanos())
+            .await
+        {
             Ok(ok) => ok,
             Err(err) => {
                 let _ = unsafe { libredox::call::munmap(address.cast(), aligned_size) };
@@ -394,7 +390,7 @@ impl Fmap {
         })
     }
 
-    pub unsafe fn sync<D: Disk>(
+    pub async unsafe fn sync<D: Disk>(
         &mut self,
         node_ptr: TreePtr<Node>,
         base: *mut u8,
@@ -404,13 +400,14 @@ impl Fmap {
     ) -> Result<()> {
         if self.flags & PROT_WRITE == PROT_WRITE {
             let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-            block_on(tx.write_node(
+            tx.write_node(
                 node_ptr,
                 offset,
                 unsafe { core::slice::from_raw_parts(base.add(offset as usize), size) },
                 mtime.as_secs(),
                 mtime.subsec_nanos(),
-            ))?;
+            )
+            .await?;
         }
         Ok(())
     }
@@ -536,13 +533,14 @@ impl<D: Disk> Resource<D> for FileResource {
         }
 
         let atime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        block_on(tx.read_node(
+        tx.read_node(
             self.node_ptr,
             offset,
             buf,
             atime.as_secs(),
             atime.subsec_nanos(),
-        ))
+        )
+        .await
     }
 
     async fn write(
@@ -556,7 +554,7 @@ impl<D: Disk> Resource<D> for FileResource {
             return Err(Error::new(EBADF));
         }
         let effective_offset = if self.flags.get() & O_APPEND == O_APPEND {
-            let node = block_on(tx.read_tree(self.node_ptr))?;
+            let node = tx.read_tree(self.node_ptr).await?;
             node.data().size()
         } else {
             offset
@@ -565,17 +563,18 @@ impl<D: Disk> Resource<D> for FileResource {
             fmap_info.version += 1;
         }
         let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        block_on(tx.write_node(
+        tx.write_node(
             self.node_ptr,
             effective_offset,
             buf,
             mtime.as_secs(),
             mtime.subsec_nanos(),
-        ))
+        )
+        .await
     }
 
-    fn fsize(&self, tx: &mut Transaction<'_, D>) -> Result<u64> {
-        let node = block_on(tx.read_tree(self.node_ptr))?;
+    async fn fsize(&self, tx: &mut Transaction<'_, D>) -> Result<u64> {
+        let node = tx.read_tree(self.node_ptr).await?;
         Ok(node.data().size())
     }
 
@@ -666,7 +665,8 @@ impl<D: Disk> Resource<D> for FileResource {
                         range.start,
                         fmap_info.base,
                         tx,
-                    )?
+                    )
+                    .await?
                 };
                 //FIXME: Use result?
                 //TODO: Save aligned size for unmap
@@ -705,7 +705,8 @@ impl<D: Disk> Resource<D> for FileResource {
                     range.start,
                     (range.end - range.start) as usize,
                     tx,
-                )?;
+                )
+                .await?;
             }
 
             //FIXME: Use result?
@@ -718,7 +719,7 @@ impl<D: Disk> Resource<D> for FileResource {
         // Allow release of node if not in use anymore
         if !fmap_info.in_use() {
             // Notify filesystem of close
-            block_on(tx.on_close_node(self.node_ptr))?;
+            tx.on_close_node(self.node_ptr).await?;
 
             // if this fmap version is outdated it's no use
             if fmap_info.stale() {
@@ -757,7 +758,8 @@ impl<D: Disk> Resource<D> for FileResource {
                         range.start,
                         (range.end - range.start) as usize,
                         tx,
-                    )?;
+                    )
+                    .await?;
                 }
             }
         }
@@ -768,7 +770,8 @@ impl<D: Disk> Resource<D> for FileResource {
     async fn truncate(&self, len: u64, tx: &mut Transaction<'_, D>) -> Result<()> {
         if self.flags.get() & O_ACCMODE == O_RDWR || self.flags.get() & O_ACCMODE == O_WRONLY {
             let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-            block_on(tx.truncate_node(self.node_ptr, len, mtime.as_secs(), mtime.subsec_nanos()))?;
+            tx.truncate_node(self.node_ptr, len, mtime.as_secs(), mtime.subsec_nanos())
+                .await?;
             Ok(())
         } else {
             Err(Error::new(EBADF))
@@ -776,7 +779,7 @@ impl<D: Disk> Resource<D> for FileResource {
     }
 
     async fn utimens(&self, times: &[TimeSpec], tx: &mut Transaction<'_, D>) -> Result<()> {
-        let mut node = block_on(tx.read_tree(self.node_ptr))?;
+        let mut node = tx.read_tree(self.node_ptr).await?;
 
         if node.data().uid() == self.uid || self.uid == 0 {
             if let &[atime, mtime] = times {
@@ -797,7 +800,7 @@ impl<D: Disk> Resource<D> for FileResource {
                 }
 
                 if node_changed {
-                    block_on(tx.sync_tree(node))?;
+                    tx.sync_tree(node).await?;
                 }
             }
             Ok(())
@@ -958,15 +961,8 @@ impl<'a, D: Disk> Resource<D> for OpaqueResource<'a> {
         for_both!(self, write, fmaps, buf, offset, tx)
     }
 
-    fn fsize(&self, tx: &mut Transaction<'_, D>) -> Result<u64> {
-        match self {
-            OpaqueResource::Dir(dir_resource) => {
-                <DirResource as Resource<D>>::fsize(dir_resource, tx)
-            }
-            OpaqueResource::File(file_resource) => {
-                <FileResource as Resource<D>>::fsize(file_resource, tx)
-            }
-        }
+    async fn fsize(&self, tx: &mut Transaction<'_, D>) -> Result<u64> {
+        for_both!(self, fsize, tx)
     }
 
     async fn fmap(

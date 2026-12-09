@@ -1,4 +1,3 @@
-use core::cell::RefCell;
 use core::unreachable;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -38,6 +37,8 @@ use crate::mount::redox::resource::OpaqueResource;
 use crate::{BLOCK_SIZE, Disk, FileSystem, Node, Transaction, TreeData, TreePtr};
 
 use super::resource::{DirResource, Entry, FileMmapInfo, FileResource, Resource};
+
+static NEXT_HANDLE_ID: AtomicUsize = AtomicUsize::new(0);
 
 enum Handle<D: Disk + Send + 'static> {
     ResourceDir((DirResource, PhantomData<D>)),
@@ -90,7 +91,6 @@ pub struct FileScheme<'sock, D: Disk + Send + 'static> {
     scheme_name: RedoxScheme<'sock>,
     mounted_path: String,
     pub(crate) fs: Sharded<FileSystem<D>>,
-    next_id: AtomicUsize,
     fmap: super::resource::Fmaps,
 
     // Map of file id to other scheme's file descriptor.
@@ -111,7 +111,6 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
                 .expect("scheme name for FileScheme is not valid"),
             mounted_path,
             fs,
-            next_id: AtomicUsize::new(1),
             handles: Arc::new(DashMap::new()),
             fmap: BTreeMap::new(),
             other_scheme_fd_map: BTreeMap::new(),
@@ -131,7 +130,6 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             mounted_path: self.mounted_path.clone(),
             fs,
             proc_creds_capability: Fd::new(self.proc_creds_capability.raw()),
-            next_id: Default::default(),
             handles: self.handles.clone(),
             fmap: Default::default(),
             other_scheme_fd_map: Default::default(),
@@ -232,6 +230,8 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
         flags: usize,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
+        let mut tx = Transaction::new(&mut self.fs);
+
         let CallerCtx { uid, gid, .. } = *ctx;
 
         // println!("Open '{}' {:X}", &path, flags);
@@ -239,14 +239,8 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
         //TODO: try to move things into one transaction
         let scheme_name = &self.scheme_name;
         let mut nodes = SmallVec::new();
-        let node_opt = self
-            .fs
-            .tx(async |tx| {
-                let res =
-                    Self::path_nodes(scheme_name, tx, start_ptr, &path, uid, gid, &mut nodes).await;
-                res
-            })
-            .await?;
+        let node_opt =
+            Self::path_nodes(scheme_name, &mut tx, start_ptr, &path, uid, gid, &mut nodes).await?;
 
         let parent_ptr_opt = nodes.last().map(|x| x.0.ptr());
         let handle: Handle<D> = match node_opt {
@@ -263,9 +257,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
 
                         let mut children = Vec::new();
 
-                        self.fs
-                            .tx(async |tx| tx.child_nodes(node.ptr(), &mut children).await)
-                            .await?;
+                        tx.child_nodes(node.ptr(), &mut children).await?;
 
                         let mut data = Vec::new();
                         for child in children.iter() {
@@ -309,21 +301,16 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
                 {
                     // Without O_NOFOLLOW, we have to continue traversing symlink
                     let mut resolve_nodes = SmallVec::new();
-                    let resolved = self
-                        .fs
-                        .tx(async |tx| {
-                            Self::resolve_symlink(
-                                scheme_name,
-                                tx,
-                                uid,
-                                gid,
-                                path,
-                                node,
-                                &mut resolve_nodes,
-                            )
-                            .await
-                        })
-                        .await?;
+                    let resolved = Self::resolve_symlink(
+                        scheme_name,
+                        &mut tx,
+                        uid,
+                        gid,
+                        path,
+                        node,
+                        &mut resolve_nodes,
+                    )
+                    .await?;
                     return match resolved {
                         ResolveResult::Normal(redox_reference) => {
                             Box::pin(self.open(redox_reference, flags, ctx)).await
@@ -375,11 +362,8 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
                         }
 
                         let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                        self.fs
-                            .tx(async |tx| {
-                                tx.truncate_node(node_ptr, 0, mtime.as_secs(), mtime.subsec_nanos())
-                                    .await
-                            })
+
+                        tx.truncate_node(node_ptr, 0, mtime.as_secs(), mtime.subsec_nanos())
                             .await?;
                     }
 
@@ -425,28 +409,25 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
                     Node::MODE_FILE
                 };
 
-                let node_ptr = self
-                    .fs
-                    .tx(async |tx| {
-                        let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                        let mut node = tx
-                            .create_node(
-                                parent.ptr(),
-                                &last_part,
-                                mode_type as u16 | (flags as u16 & Node::MODE_PERM),
-                                ctime.as_secs(),
-                                ctime.subsec_nanos(),
-                            )
-                            .await?;
-                        let node_ptr = node.ptr();
-                        if node.data().uid() != uid || node.data().gid() != gid {
-                            node.data_mut().set_uid(uid);
-                            node.data_mut().set_gid(gid);
-                            tx.sync_tree(node).await?;
-                        }
-                        Ok(node_ptr)
-                    })
-                    .await?;
+                let node_ptr = {
+                    let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                    let mut node = tx
+                        .create_node(
+                            parent.ptr(),
+                            &last_part,
+                            mode_type as u16 | (flags as u16 & Node::MODE_PERM),
+                            ctime.as_secs(),
+                            ctime.subsec_nanos(),
+                        )
+                        .await?;
+                    let node_ptr = node.ptr();
+                    if node.data().uid() != uid || node.data().gid() != gid {
+                        node.data_mut().set_uid(uid);
+                        node.data_mut().set_gid(gid);
+                        tx.sync_tree(node).await?;
+                    }
+                    node_ptr
+                };
 
                 if dir {
                     Handle::ResourceDir((
@@ -472,7 +453,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
                         .or_insert_with(FileMmapInfo::new);
                     if !fmap_info.in_use() {
                         // Notify filesystem of open
-                        self.fs.tx(async |tx| tx.on_open_node(node_ptr)).await?;
+                        tx.on_open_node(node_ptr)?;
                     }
                     Ok(())
                 }
@@ -480,9 +461,9 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             .await
             .unwrap()?;
 
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         self.handles.insert(id, handle);
-
+        tx.commit(false).await?;
         Ok(OpenResult::ThisScheme {
             number: id,
             flags: NewFdFlags::POSITIONED,
@@ -500,7 +481,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             return Err(Error::new(EXDEV));
         }
         let path = redox_path.to_standard().to_string();
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         let handle = Handle::ResourceExternal((path, PhantomData));
         self.handles.insert(id, handle);
         Ok(OpenResult::ThisScheme {
@@ -971,7 +952,7 @@ pub async fn resolve_path<'a, 'b, D: Disk + Send + 'static>(
 
 impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
     fn scheme_root(&mut self) -> Result<usize> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         self.handles.insert(id, Handle::SchemeRoot);
         Ok(id)
     }
@@ -1083,7 +1064,7 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
         self.handles
             .get_mut(&id)
             .ok_or(Error::new(EBADF))?
-            .with_resource(async |file| self.fs.tx(async |tx| file.fsize(tx)).await)
+            .with_resource(async |file| self.fs.tx(async |tx| file.fsize(tx).await).await)
             .await
             .flatten()
     }

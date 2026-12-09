@@ -1,7 +1,7 @@
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::{fmt, mem, ops, slice};
 use endian_num::Le;
-use runtime::THREAD_ID;
+use runtime::{THREAD_ID, check_access};
 
 use crate::{BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, BlockPtr, BlockTrait, Node, TreePtr};
 
@@ -10,6 +10,34 @@ pub const ALLOC_LIST_ENTRIES: usize =
 pub const RELEASE_LIST_ENTRIES: usize = (BLOCK_SIZE as usize
     - mem::size_of::<BlockPtr<ReleaseList>>())
     / mem::size_of::<TreePtr<Node>>();
+
+static mut COMMITTED_ALLOCATOR_STATE: Option<Allocator> = None;
+
+pub async fn with_committed_allocator_state<T>(
+    txid: u64,
+    mut f: impl AsyncFnMut(&Allocator) -> T,
+) -> T {
+    check_access(txid);
+
+    #[allow(static_mut_refs)]
+    f(unsafe {
+        COMMITTED_ALLOCATOR_STATE
+            .as_ref()
+            .expect("Expected this to be initialised")
+    })
+    .await
+}
+
+/// __SAFETY__: This must not be called from within the closure passed to
+/// [`with_committed_allocator_state`] (see above).
+pub async unsafe fn set_committed_allocator_state(txid: u64, allocator: Allocator) {
+    if txid != 0 || THREAD_ID.get() != usize::MAX {
+        check_access(txid);
+    }
+    unsafe {
+        COMMITTED_ALLOCATOR_STATE = Some(allocator);
+    }
+}
 
 /// The RedoxFS block allocator. This struct manages all "data" blocks in RedoxFS
 /// (i.e, all blocks that aren't reserved or part of the header chain).
@@ -136,10 +164,6 @@ impl Allocator {
 
     /// Deallocate the given block, marking it "free" so that it can be re-used later.
     pub fn deallocate(&mut self, addr: BlockAddr) {
-        assert!(
-            THREAD_ID.get() == usize::MAX,
-            "Only Master thread can perform deallocations"
-        );
         // When we deallocate, we check if block we're deallocating has a free sibling.
         // If it does, we join the two to create one free block in the next (higher) level.
         //

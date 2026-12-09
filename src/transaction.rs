@@ -3,24 +3,41 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
+use concurrent_queue::ConcurrentQueue;
 use core::{
     cmp::min,
     mem,
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Mul},
+    sync::atomic::AtomicU64,
 };
-use runtime::{MasterThreadRequestStatus, THREAD_ID};
+use runtime::{CURRENTLY_COMMITTING_TRANSACTION, RequestStatus, THREAD_ID, THREADS_READY};
 use syscall::error::{
     EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ERANGE, Error, Result,
 };
 
 use crate::{
-    ALLOC_GC_THRESHOLD, ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, BlockAddr, BlockData,
-    BlockLevel, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH, DirEntry, DirList, Disk,
-    FileSystem, Header, Node, NodeFlags, NodeLevel, NodeLevelData, RecordRaw, ReleaseList,
-    TreeData, TreePtr,
-    filesystem::{GLOBAL_REQUEST_QUEUE, MasterThreadRequest, encryption},
+    ALLOC_GC_THRESHOLD, ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, BLOCK_SIZE,
+    BlockAddr, BlockData, BlockLevel, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH,
+    DirEntry, DirList, Disk, DummyDisk, FileSystem, Header, Node, NodeFlags, NodeLevel,
+    NodeLevelData, RecordRaw, ReleaseList, TreeData, TreeList, TreePtr, allocator,
+    filesystem::{GLOBAL_REQUEST_QUEUE, MasterThreadRequest, WriteCacheElementType, encryption},
     htree::{self, HTreeHash, HTreeNode, HTreePtr},
+    tree::TREE_INSERTIONS,
 };
+
+static TRANSACTION_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TRANSACTION_QUEUE: ConcurrentQueue<DeferredTransaction> = ConcurrentQueue::unbounded();
+static GLOBAL_TRANSACTION_LOCK: async_lock::Mutex<()> = async_lock::Mutex::new(());
+
+pub fn put_transaction<D: Disk + Send + 'static>(tx: Transaction<D>) {
+    let tx = DeferredTransaction {
+        allocator: tx.allocator,
+        header: tx.header,
+        dealloc: tx.deallocate,
+        write_cache: tx.write_cache,
+    };
+    TRANSACTION_QUEUE.push(tx).map_err(|_| ()).unwrap();
+}
 
 pub(crate) fn level_data(node: &TreeData<Node>) -> Result<&NodeLevelData> {
     node.data().level_data().ok_or_else(|| {
@@ -75,7 +92,8 @@ pub struct Transaction<'a, D: Disk> {
     pub(crate) allocator: Allocator,
     allocator_log: VecDeque<AllocEntry>,
     deallocate: Vec<BlockAddr>,
-    pub(crate) write_cache: BTreeMap<BlockAddr, Vec<u8>>,
+    pub(crate) write_cache: BTreeMap<BlockAddr, WriteCacheElementType>,
+    id: u64,
 }
 
 impl<'a, D: Disk> Transaction<'a, D> {
@@ -90,13 +108,23 @@ impl<'a, D: Disk> Transaction<'a, D> {
             allocator_log: VecDeque::new(),
             deallocate: Vec::new(),
             write_cache: BTreeMap::new(),
+            id: TRANSACTION_COUNTER.fetch_add(1, core::sync::atomic::Ordering::AcqRel),
         }
     }
 
     pub async fn commit(mut self, squash: bool) -> Result<()> {
+        #[allow(unused_variables)]
+        let guard = GLOBAL_TRANSACTION_LOCK.lock().await;
+        CURRENTLY_COMMITTING_TRANSACTION.store(self.id, core::sync::atomic::Ordering::Release);
+
         self.sync(squash).await?;
         self.fs.header = self.header;
-        self.fs.allocator = self.allocator;
+        self.fs.allocator = self.allocator.clone();
+        unsafe {
+            allocator::set_committed_allocator_state(self.id, self.allocator).await;
+        }
+        // todo: communicate changes to master (this can allow the master to reuse deallocated blocks
+        // avoiding ENOSPC in some cases)
         Ok(())
     }
 
@@ -122,7 +150,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 None => Err(Error::new(ENOSPC)),
             };
         }
-        let status = Arc::new(MasterThreadRequestStatus::<BlockAddr>::new());
+        let status = Arc::new(RequestStatus::<BlockAddr>::new());
         let req = MasterThreadRequest::AllocateBlocks {
             meta,
             status: status.clone(),
@@ -137,16 +165,6 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// Deallocate the given block.
     /// - unsafe because order must be done carefully and changes must be flushed to disk
     pub(crate) async unsafe fn deallocate(&mut self, ctx: &mut dyn AllocCtx, addr: BlockAddr) {
-        if THREAD_ID.get() != usize::MAX {
-            let status = Arc::new(MasterThreadRequestStatus::<()>::new());
-            GLOBAL_REQUEST_QUEUE
-                .push(MasterThreadRequest::DeallocateBlocks(addr, status.clone()))
-                .map_err(|_| ())
-                .unwrap();
-            let _ = status.result().await.expect("Deallocation cannot fail");
-            ctx.deallocate(addr);
-            return;
-        }
         //TODO: should we use some sort of not-null abstraction?
         assert!(!addr.is_null());
 
@@ -198,14 +216,30 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// periodically be fully rebuilt using the state of `self.allocator`.
     /// This rebuild can be forced by setting `force_squash` to `true`.
     async fn sync_allocator(&mut self, force_squash: bool) -> Result<bool> {
-        if THREAD_ID.get() != usize::MAX {
-            let status = Arc::new(MasterThreadRequestStatus::new());
-            GLOBAL_REQUEST_QUEUE
-                .push(MasterThreadRequest::SyncAlloc(force_squash, status.clone()))
-                .map_err(|_| ())
-                .unwrap();
+        if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) {
+            self.allocator =
+                allocator::with_committed_allocator_state(self.id, async |allocator| {
+                    let mut allocator = allocator.clone();
+                    for entry in &self.allocator_log {
+                        allocator
+                            .allocate_exact(unsafe {
+                                BlockAddr::new(
+                                    entry.index(),
+                                    BlockMeta::new(BlockLevel::for_bytes(
+                                        (entry.count() as u64).mul(BLOCK_SIZE),
+                                    )),
+                                )
+                            })
+                            .expect("Expected on-disk alloc state to be consistent");
+                    }
 
-            return status.result().await;
+                    for entry in &self.deallocate {
+                        allocator.deallocate(*entry);
+                    }
+
+                    allocator
+                })
+                .await;
         }
 
         let mut prev_ptr = BlockPtr::default();
@@ -301,17 +335,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
     /// Write all changes cached in this [`Transaction`] to disk.
     pub async fn sync(&mut self, force_squash: bool) -> Result<bool> {
-        if THREAD_ID.get() != usize::MAX {
-            let status = Arc::new(MasterThreadRequestStatus::<bool>::new());
-            GLOBAL_REQUEST_QUEUE
-                .push(MasterThreadRequest::SyncAlloc(force_squash, status.clone()))
-                .map_err(|_| ())
-                .unwrap();
-            return status.result().await;
-        }
-        // Make sure alloc is synced
         self.sync_allocator(force_squash).await?;
-
         // Write all items in write cache
 
         if !self.write_cache.is_empty() {
@@ -320,10 +344,46 @@ impl<'a, D: Disk> Transaction<'a, D> {
             assert!(self.header_changed);
         }
 
-        for (block_addr, buf) in self.write_cache.iter_mut() {
-            encryption::redoxfs_encrypt(buf, *block_addr);
+        let mut new_cowshot = runtime::CowShot::default();
+
+        for (block_addr, r#type) in self.write_cache.iter_mut() {
+            let data = match r#type {
+                WriteCacheElementType::Write(data) => data,
+                WriteCacheElementType::CoW {
+                    old_addr,
+                    tree_level,
+                    index,
+                    data,
+                } => {
+                    let new_addr = block_addr;
+                    // the actual generic type doesnt matter as `TreeList` just contains ptrs
+                    let tree_list = plain::from_bytes::<TreeList<()>>(data.as_slice())
+                        .expect("byte buf and treelist should be inter-convertible");
+                    let old = tree_list.ptrs[*index];
+
+                    runtime::with_previous_cowshot(self.id, async |old_cowshot| {
+                        old_cowshot.map(|e| {
+                            e.compare_and_replace(
+                                *tree_level,
+                                data.as_mut_slice(),
+                                old_addr.index(),
+                            )
+                        })
+                    })
+                    .await;
+
+                    let tree_list = plain::from_mut_bytes::<TreeList<()>>(data.as_mut_slice())
+                        .expect("byte buf and treelist should be inter-convertible");
+                    tree_list.ptrs[*index] = old;
+
+                    new_cowshot.set_data(*tree_level, data, (old_addr.index(), new_addr.index()));
+
+                    data
+                }
+            };
+            encryption::redoxfs_encrypt(data, *block_addr);
             unsafe {
-                self.fs.write_at(block_addr.index(), buf).await?;
+                self.fs.disk.write_at(block_addr.index(), data).await?;
             }
         }
 
@@ -337,6 +397,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
             return Ok(false);
         }
 
+        crate::header::with_committed_header(self.id, async |header| {
+            self.header.generation = header.generation
+        })
+        .await;
         // Update header to next generation
         let generation = self.header.update(encryption::get_opt());
 
@@ -345,6 +409,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
         self.fs.write_header(generation, self.header).await?;
 
         self.header_changed = false;
+        unsafe {
+            runtime::update_cowshot(self.id, new_cowshot);
+            crate::header::set_committed_header(self.id, self.header).await;
+        };
         Ok(true)
     }
 
@@ -367,11 +435,12 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 return Err(Error::new(ENOENT));
             }
         };
-        if let Some(raw) = self.write_cache.get(&ptr.addr()) {
+        if let Some(raw) = self.write_cache.get(&ptr.addr()).map(|e| e.data()) {
             data.copy_from_slice(raw);
         } else {
             unsafe {
                 self.fs
+                    .disk
                     .read_at(self.fs.reserved_blocks() + ptr.addr().index(), &mut data)
                     .await?;
             };
@@ -476,11 +545,11 @@ impl<'a, D: Disk> Transaction<'a, D> {
         Ok(BlockData::new(BlockAddr::null(BlockMeta::new(level)), raw))
     }
 
-    /// Write block data to a new address, returning new address
-    pub async fn sync_block<T: BlockTrait + Deref<Target = [u8]>>(
+    pub async fn sync_block_inner<T: BlockTrait + Deref<Target = [u8]>>(
         &mut self,
         ctx: &mut dyn AllocCtx,
         mut block: BlockData<T>,
+        tree_level_and_index: Option<(u8, usize)>,
     ) -> Result<BlockPtr<T>> {
         // Swap block to new address
         let meta = block.addr().meta();
@@ -492,8 +561,29 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 self.deallocate(ctx, old_addr).await;
             }
         }
+        if let Some((level, index)) = tree_level_and_index {
+            self.write_cache.insert(
+                block.addr(),
+                WriteCacheElementType::CoW {
+                    old_addr,
+                    tree_level: level,
+                    index,
+                    data: block.data().to_vec(),
+                },
+            );
+            return Ok(block.create_ptr());
+        }
         // Write new block
         unsafe { self.write_block(block) }
+    }
+
+    /// Write block data to a new address, returning new address
+    pub async fn sync_block<T: BlockTrait + Deref<Target = [u8]>>(
+        &mut self,
+        ctx: &mut dyn AllocCtx,
+        block: BlockData<T>,
+    ) -> Result<BlockPtr<T>> {
+        self.sync_block_inner(ctx, block, None).await
     }
 
     /// Write block data, returning a calculated block pointer
@@ -511,8 +601,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
             return Err(Error::new(ENOENT));
         }
 
-        self.write_cache
-            .insert(block.addr(), block.data().deref().to_vec());
+        self.write_cache.insert(
+            block.addr(),
+            WriteCacheElementType::Write(block.data().to_vec()),
+        );
 
         Ok(block.create_ptr())
     }
@@ -569,9 +661,12 @@ impl<'a, D: Disk> Transaction<'a, D> {
         &mut self,
         block_ptr: BlockPtr<T>,
     ) -> Result<TreePtr<T>> {
+        let old = TREE_INSERTIONS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         // Remember that if there is a free block at any level it will always sync when it
         // allocates at the lowest level, so we can save a write by not writing each level as it
         // is allocated.
+
+        let mut c = 0;
         unsafe {
             let mut l3 = self.read_block(self.header.tree).await?;
             for i3 in 0..l3.data().ptrs.len() {
@@ -594,6 +689,11 @@ impl<'a, D: Disk> Transaction<'a, D> {
                                 continue;
                             }
 
+                            if c < old {
+                                c += 1;
+                                continue;
+                            }
+
                             let pn = l0.data().ptrs[i0];
                             assert!(pn.is_null());
 
@@ -610,14 +710,18 @@ impl<'a, D: Disk> Transaction<'a, D> {
                             l0.data_mut().ptrs[i0] = block_ptr.cast();
                             l1.data_mut()
                                 .set_branch_full(i1, l0.data().tree_list_is_full());
-                            l1.data_mut().ptrs[i1] = self.sync_block(&mut FsCtx, l0).await?;
+                            l1.data_mut().ptrs[i1] =
+                                self.sync_block_inner(&mut FsCtx, l0, Some((0, i0))).await?;
                             l2.data_mut()
                                 .set_branch_full(i2, l1.data().tree_list_is_full());
-                            l2.data_mut().ptrs[i2] = self.sync_block(&mut FsCtx, l1).await?;
+                            l2.data_mut().ptrs[i2] =
+                                self.sync_block_inner(&mut FsCtx, l1, Some((1, i1))).await?;
                             l3.data_mut()
                                 .set_branch_full(i3, l2.data().tree_list_is_full());
-                            l3.data_mut().ptrs[i3] = self.sync_block(&mut FsCtx, l2).await?;
-                            self.header.tree = self.sync_block(&mut FsCtx, l3).await?;
+                            l3.data_mut().ptrs[i3] =
+                                self.sync_block_inner(&mut FsCtx, l2, Some((2, i2))).await?;
+                            self.header.tree =
+                                self.sync_block_inner(&mut FsCtx, l3, Some((3, i3))).await?;
                             self.header_changed = true;
 
                             return Ok(tree_ptr);
@@ -659,7 +763,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe { self.deallocate(&mut fsctx, l0.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block(&mut FsCtx, l0).await?
+            self.sync_block_inner(&mut FsCtx, l0, Some((0, i0))).await?
         };
 
         l1.data_mut().set_branch_full(i1, false);
@@ -668,7 +772,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe { self.deallocate(&mut fsctx, l1.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block(&mut fsctx, l1).await?
+            self.sync_block_inner(&mut fsctx, l1, Some((1, i1))).await?
         };
 
         l2.data_mut().set_branch_full(i2, false);
@@ -677,7 +781,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe { self.deallocate(&mut fsctx, l2.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block(&mut FsCtx, l2).await?
+            self.sync_block_inner(&mut FsCtx, l2, Some((2, i2))).await?
         };
 
         l3.data_mut().set_branch_full(i3, false);
@@ -686,7 +790,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe { self.deallocate(&mut fsctx, l3.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block(&mut fsctx, l3).await?
+            self.sync_block_inner(&mut fsctx, l3, Some((3, i3))).await?
         };
 
         self.header.tree = l3_ptr;
@@ -726,10 +830,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
             // Write updates to newly allocated blocks
             l0.data_mut().ptrs[i0] = self.sync_block(&mut FsCtx, raw).await?;
-            l1.data_mut().ptrs[i1] = self.sync_block(&mut FsCtx, l0).await?;
-            l2.data_mut().ptrs[i2] = self.sync_block(&mut FsCtx, l1).await?;
-            l3.data_mut().ptrs[i3] = self.sync_block(&mut FsCtx, l2).await?;
-            self.header.tree = self.sync_block(&mut FsCtx, l3).await?;
+            l1.data_mut().ptrs[i1] = self.sync_block_inner(&mut FsCtx, l0, Some((0, i0))).await?;
+            l2.data_mut().ptrs[i2] = self.sync_block_inner(&mut FsCtx, l1, Some((1, i1))).await?;
+            l3.data_mut().ptrs[i3] = self.sync_block_inner(&mut FsCtx, l2, Some((2, i2))).await?;
+            self.header.tree = self.sync_block_inner(&mut FsCtx, l3, Some((3, i3))).await?;
             self.header_changed = true;
         }
 
@@ -1249,7 +1353,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
     /// Notify of node open, for tracking node usage
     pub fn on_open_node(&mut self, node_ptr: TreePtr<Node>) -> Result<()> {
-        let entry = self.fs.node_usages.entry(node_ptr.id()).or_insert(0);
+        let mut entry = self.fs.node_usages.entry(node_ptr.id()).or_insert(0);
         *entry = entry.checked_add(1).ok_or_else(|| {
             #[cfg(feature = "log")]
             log::error!("node {} usage overflow", node_ptr.id());
@@ -1265,7 +1369,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
     pub async fn on_close_node(&mut self, node_ptr: TreePtr<Node>) -> Result<()> {
         // Subtract from usages and return if not zero
         match self.fs.node_usages.get_mut(&node_ptr.id()) {
-            Some(entry) => {
+            Some(mut entry) => {
                 *entry = entry.checked_sub(1).ok_or_else(|| {
                     #[cfg(feature = "log")]
                     log::error!("node {} usage underflow", node_ptr.id());
@@ -1318,7 +1422,12 @@ impl<'a, D: Disk> Transaction<'a, D> {
             let mut empty = true;
             for entry in release.data_mut().entries.iter_mut() {
                 if !entry.is_null() {
-                    let usages = self.fs.node_usages.get(&entry.id()).copied().unwrap_or(0);
+                    let usages = self
+                        .fs
+                        .node_usages
+                        .get(&entry.id())
+                        .map(|e| *e)
+                        .unwrap_or(0);
                     if usages == 0 {
                         release_nodes.push(*entry);
                         *entry = TreePtr::default();
@@ -1362,7 +1471,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             .fs
             .node_usages
             .get(&node_ptr.id())
-            .copied()
+            .map(|e| *e)
             .unwrap_or(0);
         if usages > 0 {
             let mut release = unsafe { self.read_block_or_empty(self.header.release).await? };
@@ -2143,4 +2252,11 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         Ok(buf.len())
     }
+}
+
+struct DeferredTransaction {
+    allocator: Allocator,
+    header: Header,
+    dealloc: Vec<BlockAddr>,
+    write_cache: BTreeMap<BlockAddr, WriteCacheElementType>,
 }

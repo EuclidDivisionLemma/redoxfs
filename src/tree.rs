@@ -1,11 +1,14 @@
-use core::{marker::PhantomData, mem, ops, slice};
+use core::{marker::PhantomData, mem, ops, slice, sync::atomic::AtomicU64};
 use endian_num::Le;
 
 use crate::{BlockLevel, BlockPtr, BlockRaw, BlockTrait};
 
 // 1 << 8 = 256, this is the number of entries in a TreeList
 const TREE_LIST_SHIFT: u32 = 8;
-const TREE_LIST_ENTRIES: usize = (1 << TREE_LIST_SHIFT) - 2;
+pub const TREE_LIST_ENTRIES: usize = (1 << TREE_LIST_SHIFT) - 2;
+
+// todo: periodically reset this counter
+pub static TREE_INSERTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// A tree with 4 levels
 pub type Tree = TreeList<TreeList<TreeList<TreeList<BlockRaw>>>>;
@@ -56,6 +59,8 @@ pub struct TreeList<T> {
     pub ptrs: [BlockPtr<T>; TREE_LIST_ENTRIES],
     pub full_flags: [u128; 2],
 }
+
+unsafe impl plain::Plain for TreeList<()> {}
 
 impl<T> TreeList<T> {
     pub fn tree_list_is_full(&self) -> bool {

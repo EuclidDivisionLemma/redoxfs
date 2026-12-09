@@ -11,16 +11,15 @@ pub mod hw;
 mod runner;
 
 use std::{
-    cell::{Cell, OnceCell, UnsafeCell},
-    ops::{Add, Deref, DerefMut, Mul, Rem},
+    cell::Cell,
+    ops::{Deref, DerefMut},
     slice,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize},
     },
 };
 
-use concurrent_queue::ConcurrentQueue;
 use futures_lite::future::yield_now;
 pub use runner::{Receiver, Runtime, Sender};
 
@@ -84,19 +83,16 @@ thread_local! {
     static SHARD_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 }
 
-pub struct ShardRequest {
+pub enum ShardRequestKind {
+    Read(u64, u64),
+    Write(u64, u64),
+}
+
+pub struct ShardRequest<U> {
     /// The thread that initiated the request.
-    pub requestor: usize,
-    pub counter: Arc<AtomicIsize>,
+    pub status: Arc<RequestStatus<U>>,
     pub request: ShardRequestKind,
 }
-
-pub enum ShardRequestKind {
-    Read(u64, OwnedArray<true>),   // block-addr, buf to read into
-    Write(u64, OwnedArray<false>), // block addr, data to write
-}
-
-pub type ShardRequestQueue = Arc<ConcurrentQueue<ShardRequest>>;
 
 pub struct ThreadInfo {
     pub num_shards: usize,
@@ -105,7 +101,6 @@ pub struct ThreadInfo {
 }
 
 thread_local! {
-    pub static PRIVATE_SHARD_REQUEST_QUEUE: OnceCell<ShardRequestQueue> = OnceCell::new();
     pub static THREAD_ID: Cell<usize> = Cell::new(usize::MAX);
 }
 
@@ -197,19 +192,19 @@ impl AsMut<[u8]> for OwnedArray<true> {
     }
 }
 
-pub struct MasterThreadRequestStatus<T> {
+pub struct RequestStatus<T> {
     status: AtomicUsize,
-    result: UnsafeCell<Option<Result<T>>>,
+    result: Cell<Option<Result<T>>>,
 }
 
-impl<T: Copy> MasterThreadRequestStatus<T> {
+impl<T: Copy> RequestStatus<T> {
     pub const WAITING: usize = 0;
     pub const FINISHED: usize = 1;
 
     pub fn new() -> Self {
         Self {
             status: AtomicUsize::new(Self::WAITING),
-            result: UnsafeCell::new(None),
+            result: Cell::new(None),
         }
     }
 
@@ -221,7 +216,7 @@ impl<T: Copy> MasterThreadRequestStatus<T> {
         assert!(THREAD_ID.get() == usize::MAX);
         // the first assert guarantees that we are the exclusive mutator
         // since only 2 threads are allowed to access it
-        assert!(unsafe { self.result.as_mut_unchecked().replace(result).is_none() });
+        self.result.set(Some(result));
         self.status
             .store(Self::FINISHED, std::sync::atomic::Ordering::Relaxed);
     }
@@ -232,8 +227,91 @@ impl<T: Copy> MasterThreadRequestStatus<T> {
             yield_now().await;
         }
         assert!(self.get() == Self::FINISHED);
-        // the first assert guarantees that we are the exclusive accessor
-        // since only 2 threads are allowed to access it
-        unsafe { self.result.as_ref_unchecked().unwrap() }
+
+        self.result.get().unwrap()
+    }
+}
+
+pub const BLOCK_SIZE: usize = 4096;
+
+pub struct TreeData {
+    new_id: u64,
+    old_id: u64,
+    data: [u8; BLOCK_SIZE],
+}
+
+impl Default for TreeData {
+    fn default() -> Self {
+        Self {
+            new_id: Default::default(),
+            old_id: Default::default(),
+            data: [0u8; BLOCK_SIZE],
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct CowShot {
+    l0: TreeData,
+    l1: TreeData,
+    l2: TreeData,
+    l3: TreeData,
+}
+
+impl CowShot {
+    pub fn compare_and_replace(&self, level: u8, other: &mut [u8], other_id: u64) {
+        let tree_data = match level {
+            0 => &self.l0,
+            1 => &self.l1,
+            2 => &self.l2,
+            3 => &self.l3,
+            _ => unreachable!(),
+        };
+
+        if tree_data.old_id == other_id {
+            other.copy_from_slice(tree_data.data.as_slice());
+        }
+    }
+
+    pub fn set_data(&mut self, level: u8, data: &mut [u8], ids: (u64, u64)) {
+        let tree_data = match level {
+            0 => &mut self.l0,
+            1 => &mut self.l1,
+            2 => &mut self.l2,
+            3 => &mut self.l3,
+            _ => unreachable!(),
+        };
+        tree_data.data.copy_from_slice(data);
+        tree_data.old_id = ids.0;
+        tree_data.new_id = ids.1;
+    }
+}
+
+pub static CURRENTLY_COMMITTING_TRANSACTION: AtomicU64 = AtomicU64::new(0);
+static mut PREVIOUS_COWSHOT: Option<CowShot> = None;
+
+pub async fn with_previous_cowshot<T>(
+    txid: u64,
+    mut f: impl AsyncFnMut(Option<&CowShot>) -> T,
+) -> T {
+    check_access(txid);
+
+    #[allow(static_mut_refs)]
+    f(unsafe { PREVIOUS_COWSHOT.as_ref() }).await
+}
+
+/// __SAFETY__: This must not be called inside the closure passed to [`with_previous_cowshot`]
+pub unsafe fn update_cowshot(txid: u64, cowshot: CowShot) {
+    check_access(txid);
+
+    #[allow(static_mut_refs)]
+    unsafe {
+        PREVIOUS_COWSHOT = Some(cowshot);
+    }
+}
+
+pub fn check_access(txid: u64) {
+    if CURRENTLY_COMMITTING_TRANSACTION.load(std::sync::atomic::Ordering::Acquire) != txid {
+        unreachable!("Non-committing transactions aren't allowed to access committed data");
     }
 }

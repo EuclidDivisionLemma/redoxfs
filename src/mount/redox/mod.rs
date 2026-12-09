@@ -1,18 +1,15 @@
 use concurrent_queue::ConcurrentQueue;
-use core::{cell::RefCell, sync::atomic::AtomicBool};
+use core::sync::atomic::AtomicBool;
 use futures_lite::future::yield_now;
 use redox_scheme::{
     Request, RequestKind, Response, SignalBehavior, Socket,
     scheme::{SchemeAsync, SchemeState, SchemeSync},
 };
-use runtime::{
-    NUM_SHARDS, PRIVATE_SHARD_REQUEST_QUEUE, Runtime, Shard, ShardRequestKind, ShardRequestQueue,
-    Sharded, THREAD_ID, THREADS_READY,
-};
+use runtime::{NUM_SHARDS, Runtime, Shard, Sharded, THREAD_ID, THREADS_READY};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use syscall::{EAGAIN, EIO, ENOSPC, Error, Result};
+use syscall::{EAGAIN, ENOSPC, Error, Result};
 
 use crate::{
     Disk, FileSystem, IS_UMT,
@@ -29,18 +26,12 @@ pub static ALL_THREADS_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 pub static SCHEME_REQUEST_QUEUE: ConcurrentQueue<Request> = ConcurrentQueue::unbounded();
 pub static SCHEME_RESPONSE_QUEUE: ConcurrentQueue<Response> = ConcurrentQueue::unbounded();
 
-fn thread_main<D: Disk + Send + 'static>(
-    mut scheme: FileScheme<D>,
-    thread_id: usize,
-    shard_requests: ShardRequestQueue,
-) {
-    PRIVATE_SHARD_REQUEST_QUEUE.with(|e| e.set(shard_requests).unwrap());
+fn thread_main<D: Disk + Send + 'static>(mut scheme: FileScheme<D>, thread_id: usize) {
     THREAD_ID.with(|e| e.set(thread_id));
 
     // normally this isn't okay. but since none of the current scheme calls make use of `SchemeState`,
     // it should be fine.
     let mut scheme_state = SchemeState::new();
-    let mut disk = scheme.fs.disk.clone();
     let handle_tasks = async {
         loop {
             let request = match SCHEME_REQUEST_QUEUE.pop() {
@@ -91,57 +82,57 @@ fn thread_main<D: Disk + Send + 'static>(
         }
     };
 
-    let mut handle_shard_requests = async || {
-        while IS_UMT.load(Ordering::Relaxed) == 0 {
-            let req = PRIVATE_SHARD_REQUEST_QUEUE.with(|e| e.get().unwrap().pop());
-            match req {
-                Ok(v) => {
-                    if v.counter.load(Ordering::Relaxed) < 0 {
-                        continue;
-                    }
+    // let mut handle_shard_requests = async || {
+    //     while IS_UMT.load(Ordering::Relaxed) == 0 {
+    //         let req = PRIVATE_SHARD_REQUEST_QUEUE.with(|e| e.get().unwrap().pop());
+    //         match req {
+    //             Ok(v) => {
+    //                 if v.counter.load(Ordering::Relaxed) < 0 {
+    //                     continue;
+    //                 }
 
-                    match v.request {
-                        ShardRequestKind::Read(block, mut buf) => {
-                            match unsafe { disk.read_at(block, buf.as_mut()).await } {
-                                Ok(num_bytes) => {
-                                    if num_bytes == buf.as_ref().len() {
-                                        v.counter.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    } else {
-                                        v.counter.store(-EIO as isize, Ordering::Relaxed);
-                                    }
-                                }
-                                Err(e) => v.counter.store(-e.errno as isize, Ordering::Relaxed),
-                            };
-                            core::mem::forget(buf);
-                        }
-                        ShardRequestKind::Write(block_addr, buf) => {
-                            let result = unsafe { disk.write_at(block_addr, buf.as_ref()).await };
-                            match result {
-                                Ok(num_bytes) => {
-                                    if num_bytes == buf.as_ref().len() {
-                                        v.counter.fetch_add(1, Ordering::Relaxed);
-                                    } else {
-                                        v.counter.store(-EIO as isize, Ordering::Relaxed);
-                                    }
-                                }
-                                Err(e) => v.counter.store(-e.errno as isize, Ordering::Relaxed),
-                            }
-                            core::mem::forget(buf);
-                        }
-                    };
-                }
-                Err(concurrent_queue::PopError::Closed) => unreachable!("Unexpected queue close"),
-                Err(concurrent_queue::PopError::Empty) => yield_now().await,
-            }
-        }
-    };
+    //                 match v.request {
+    //                     ShardRequestKind::Read(block, mut buf) => {
+    //                         match unsafe { disk.read_at(block, buf.as_mut()).await } {
+    //                             Ok(num_bytes) => {
+    //                                 if num_bytes == buf.as_ref().len() {
+    //                                     v.counter.fetch_add(1, Ordering::Relaxed);
+    //                                     continue;
+    //                                 } else {
+    //                                     v.counter.store(-EIO as isize, Ordering::Relaxed);
+    //                                 }
+    //                             }
+    //                             Err(e) => v.counter.store(-e.errno as isize, Ordering::Relaxed),
+    //                         };
+    //                         core::mem::forget(buf);
+    //                     }
+    //                     ShardRequestKind::Write(block_addr, buf) => {
+    //                         let result = unsafe { disk.write_at(block_addr, buf.as_ref()).await };
+    //                         match result {
+    //                             Ok(num_bytes) => {
+    //                                 if num_bytes == buf.as_ref().len() {
+    //                                     v.counter.fetch_add(1, Ordering::Relaxed);
+    //                                 } else {
+    //                                     v.counter.store(-EIO as isize, Ordering::Relaxed);
+    //                                 }
+    //                             }
+    //                             Err(e) => v.counter.store(-e.errno as isize, Ordering::Relaxed),
+    //                         }
+    //                         core::mem::forget(buf);
+    //                     }
+    //                 };
+    //             }
+    //             Err(concurrent_queue::PopError::Closed) => unreachable!("Unexpected queue close"),
+    //             Err(concurrent_queue::PopError::Empty) => yield_now().await,
+    //         }
+    //     }
+    // };
 
     let executor = smol::LocalExecutor::new();
-    let jh = executor.spawn(handle_shard_requests());
+    // let jh = executor.spawn(handle_shard_requests());
 
     futures_lite::future::block_on(executor.run(handle_tasks));
-    futures_lite::future::block_on(jh);
+    // futures_lite::future::block_on(jh);
 }
 
 async fn handle<D: Disk + Send + 'static>(
@@ -253,10 +244,8 @@ where
     }
     let num_shards = hw_info.cpuset().entries().count() - 1;
     NUM_SHARDS.set(num_shards).unwrap();
-    unsafe {
-        filesystem.set_request_queues();
-    }
-    let mut runtime = Runtime::<FileScheme<D>>::new(filesystem.request_queues(), hw_info);
+
+    let mut runtime = Runtime::<FileScheme<D>>::new(hw_info);
 
     let mountpoint = mountpoint.as_ref();
     let socket = Socket::nonblock()?;
@@ -264,7 +253,7 @@ where
     let scheme_name = format!("{}", mountpoint.display());
     let mounted_path = format!("/scheme/{}", mountpoint.display());
 
-    let master_fs = Sharded::new(filesystem.clone());
+    let master_fs = Sharded::new(unsafe { filesystem.clone() });
 
     let mut shards = filesystem.shards(num_shards).map(|e| Sharded::new(e));
 
@@ -290,18 +279,8 @@ where
 
 async fn handle_req<D: Disk>(req: MasterThreadRequest, fs: &mut FileSystem<D>) {
     match req {
-        MasterThreadRequest::UpdateHeader(header, generation, status) => {
-            status.finish(fs.write_header(generation, header).await);
-        }
         MasterThreadRequest::AllocateBlocks { meta, status } => {
             status.finish(unsafe { fs.allocator_mut().allocate(meta).ok_or(Error::new(ENOSPC)) })
-        }
-        MasterThreadRequest::DeallocateBlocks(block_addr, status) => status.finish(unsafe {
-            fs.allocator_mut().deallocate(block_addr);
-            Ok(())
-        }),
-        MasterThreadRequest::SyncAlloc(force_squash, status) => {
-            status.finish(fs.tx(async |tx| tx.sync(force_squash).await).await);
         }
     }
 }

@@ -76,6 +76,7 @@ smol = "2.0.2"
 priority-queue = "2.7.0"
 dashmap = "6.2.1"
 async-lock = "3.5.0"
+plain = "0.2.3"
 
 [features]
 default = ["std", "log", "fuse"]

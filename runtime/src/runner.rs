@@ -3,7 +3,6 @@ use std::sync::Arc;
 use concurrent_queue::ConcurrentQueue;
 
 use crate::{
-    ShardRequestQueue,
     hw::{Bitset, HwInfo},
     sched_setaffinity,
 };
@@ -16,16 +15,14 @@ pub struct ThreadPool {
 impl ThreadPool {
     pub fn spawn_on_each<T: Send + 'static>(
         &mut self,
-        f: fn(T, usize, ShardRequestQueue),
+        f: fn(T, usize),
         shards: &mut Vec<Option<T>>,
-        shard_requests: &Vec<ShardRequestQueue>,
         thread_id: &mut usize,
     ) {
         let num_cpus = self.cpuset.entries().count();
         for cpu_id in self.cpuset.entries() {
             let current = *thread_id;
             *thread_id += 1;
-            let request_queue = shard_requests[current].clone();
             let shard = shards[current].take().unwrap();
             self.threads.push((
                 current,
@@ -37,7 +34,7 @@ impl ThreadPool {
                             let mut bitset = Bitset::empty(num_cpus);
                             bitset.set(cpu_id);
                             sched_setaffinity(&bitset).unwrap();
-                            f(shard, current, request_queue)
+                            f(shard, current)
                         })
                         .expect(
                             &format!(
@@ -56,7 +53,6 @@ pub struct Runtime<T> {
     hw_info: HwInfo,
     thread_pool: Vec<(usize, ThreadPool)>, // (numa node id, threadpool)
     shards: Vec<Option<T>>,
-    shard_requests: Vec<ShardRequestQueue>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +98,7 @@ impl<T> Receiver<T> {
 }
 
 impl<T: Send + 'static> Runtime<T> {
-    pub fn new(shard_requests: Vec<ShardRequestQueue>, hw_info: HwInfo) -> Self {
+    pub fn new(hw_info: HwInfo) -> Self {
         let mut thread_pool = Vec::new();
         let first_cpu = hw_info.cpuset().entries().next().unwrap();
 
@@ -129,7 +125,6 @@ impl<T: Send + 'static> Runtime<T> {
             hw_info,
             thread_pool,
             shards: Vec::new(),
-            shard_requests: shard_requests,
         }
     }
 
@@ -139,15 +134,10 @@ impl<T: Send + 'static> Runtime<T> {
 
     /// Starts worker threads and pins each of them to a single CPU. The thread then starts with the
     /// passed function.
-    pub fn start_threads(&mut self, f: fn(T, usize, ShardRequestQueue)) {
+    pub fn start_threads(&mut self, f: fn(T, usize)) {
         let mut thread_id = 0;
         self.thread_pool.iter_mut().for_each(|(_, thread_pool)| {
-            thread_pool.spawn_on_each(
-                f,
-                &mut self.shards,
-                &mut self.shard_requests,
-                &mut thread_id,
-            );
+            thread_pool.spawn_on_each(f, &mut self.shards, &mut thread_id);
         });
     }
 
