@@ -1,7 +1,7 @@
 use alloc::{collections::BTreeSet, vec::Vec};
-use core::{fmt, mem, ops, slice};
+use core::{fmt, mem, num::NonZeroU64, ops, slice, sync::atomic::AtomicU64};
 use endian_num::Le;
-use runtime::{THREAD_ID, check_access};
+use runtime::SINGLE_THREADED;
 
 use crate::{BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, BlockPtr, BlockTrait, Node, TreePtr};
 
@@ -11,33 +11,7 @@ pub const RELEASE_LIST_ENTRIES: usize = (BLOCK_SIZE as usize
     - mem::size_of::<BlockPtr<ReleaseList>>())
     / mem::size_of::<TreePtr<Node>>();
 
-static mut COMMITTED_ALLOCATOR_STATE: Option<Allocator> = None;
-
-pub async fn with_committed_allocator_state<T>(
-    txid: u64,
-    mut f: impl AsyncFnMut(&Allocator) -> T,
-) -> T {
-    check_access(txid);
-
-    #[allow(static_mut_refs)]
-    f(unsafe {
-        COMMITTED_ALLOCATOR_STATE
-            .as_ref()
-            .expect("Expected this to be initialised")
-    })
-    .await
-}
-
-/// __SAFETY__: This must not be called from within the closure passed to
-/// [`with_committed_allocator_state`] (see above).
-pub async unsafe fn set_committed_allocator_state(txid: u64, allocator: Allocator) {
-    if txid != 0 || THREAD_ID.get() != usize::MAX {
-        check_access(txid);
-    }
-    unsafe {
-        COMMITTED_ALLOCATOR_STATE = Some(allocator);
-    }
-}
+static ALLOC_USEABLE_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// The RedoxFS block allocator. This struct manages all "data" blocks in RedoxFS
 /// (i.e, all blocks that aren't reserved or part of the header chain).
@@ -52,7 +26,7 @@ pub async unsafe fn set_committed_allocator_state(txid: u64, allocator: Allocato
 ///
 /// Higher-level blocks also allow us to more efficiently allocate memory
 /// for large files.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct Allocator {
     /// This array keeps track of all free blocks of each level,
     /// and is initialized using the AllocList chain when we open the filesystem.
@@ -65,6 +39,7 @@ pub struct Allocator {
     ///
     /// Each inner array contains a list of free block indices,
     levels: Vec<BTreeSet<u64>>,
+    unusable: Vec<BTreeSet<u64>>,
 }
 
 impl Allocator {
@@ -79,16 +54,16 @@ impl Allocator {
             let level_size = 1 << level;
             free += self.levels[level].len() as u64 * level_size;
         }
+        for level in 0..self.unusable.len() {
+            let level_size = 1 << level;
+            free += self.levels[level].len() as u64 * level_size;
+        }
         free
     }
 
     /// Find a free block of the given level, mark it as "used", and return its address.
     /// Returns [`None`] if there are no free blocks with this level.
     pub fn allocate(&mut self, meta: BlockMeta) -> Option<BlockAddr> {
-        assert!(
-            THREAD_ID.get() == usize::MAX,
-            "Only Master thread can perform allocations"
-        );
         // First, find the lowest level with a free block
         let mut free_opt = None;
         {
@@ -117,6 +92,7 @@ impl Allocator {
             let level_size = 1 << level;
             self.levels[level].insert(index + level_size);
         }
+        ALLOC_USEABLE_SIZE.fetch_sub(BLOCK_SIZE, core::sync::atomic::Ordering::Relaxed);
 
         Some(unsafe { BlockAddr::new(index, meta) })
     }
@@ -126,10 +102,6 @@ impl Allocator {
     ///
     /// Note that [`BlockAddr`] encodes the blocks location _and_ level.
     pub fn allocate_exact(&mut self, exact_addr: BlockAddr) -> Option<BlockAddr> {
-        assert!(
-            THREAD_ID.get() == usize::MAX,
-            "Only Master thread can perform allocations"
-        );
         // This function only supports level 0 right now
         assert_eq!(exact_addr.level().0, 0);
         let exact_index = exact_addr.index();
@@ -159,11 +131,29 @@ impl Allocator {
             }
         }
 
+        ALLOC_USEABLE_SIZE.fetch_sub(BLOCK_SIZE, core::sync::atomic::Ordering::Relaxed);
+
         Some(unsafe { BlockAddr::new(index_opt?, exact_addr.meta()) })
     }
 
     /// Deallocate the given block, marking it "free" so that it can be re-used later.
     pub fn deallocate(&mut self, addr: BlockAddr) {
+        if SINGLE_THREADED.load(core::sync::atomic::Ordering::Acquire) {
+            self.deallocate_inner(addr, true);
+        } else {
+            self.deallocate_inner(addr, false);
+        }
+    }
+
+    /// Deallocate the given block, marking it "free" so that it can be re-used later.
+    pub fn deallocate_inner(&mut self, addr: BlockAddr, recycle: bool) {
+        let levels = if recycle {
+            ALLOC_USEABLE_SIZE
+                .fetch_add(addr.level().bytes(), core::sync::atomic::Ordering::Relaxed);
+            &mut self.levels
+        } else {
+            &mut self.unusable
+        };
         // When we deallocate, we check if block we're deallocating has a free sibling.
         // If it does, we join the two to create one free block in the next (higher) level.
         //
@@ -171,8 +161,8 @@ impl Allocator {
         let mut index = addr.index();
         let mut level = addr.level().0;
         loop {
-            while level >= self.levels.len() {
-                self.levels.push(BTreeSet::new());
+            while level >= levels.len() {
+                levels.push(BTreeSet::new());
             }
 
             let level_size = 1 << level;
@@ -180,19 +170,19 @@ impl Allocator {
 
             let mut found = false;
             // look at all free blocks in the current level...
-            for &level_index in self.levels[level].iter() {
+            for &level_index in levels[level].iter() {
                 // - the block we just freed aligns with the next largest block, and
                 // - the second block we're looking at is the right sibling of this block
                 if index % next_size == 0 && index + level_size == level_index {
                     // "alloc" the next highest block, repeat deallocation process.
-                    self.levels[level].remove(&level_index);
+                    levels[level].remove(&level_index);
                     found = true;
                     break;
                 // - the index of this block doesn't align with the next largest block, and
                 // - the block we're looking at is the left neighbor of this block
                 } else if level_index % next_size == 0 && level_index + level_size == index {
                     // "alloc" the next highest block, repeat deallocation process.
-                    self.levels[level].remove(&level_index);
+                    levels[level].remove(&level_index);
                     index = level_index; // index moves to left block
                     found = true;
                     break;
@@ -202,13 +192,25 @@ impl Allocator {
             // We couldn't find a higher block,
             // deallocate this one and finish
             if !found {
-                self.levels[level].insert(index);
+                levels[level].insert(index);
                 return;
             }
 
             // repeat deallocation process on the
             // higher-level block we just created.
             level += 1;
+        }
+    }
+
+    pub fn recyle(&mut self) {
+        let old = core::mem::take(&mut self.unusable);
+        for (level, blocks) in old.into_iter().enumerate() {
+            for block in blocks {
+                self.deallocate_inner(
+                    unsafe { BlockAddr::new(block, BlockMeta::new(BlockLevel(level))) },
+                    true,
+                );
+            }
         }
     }
 }
@@ -394,7 +396,7 @@ fn allocator_test() {
 
     assert_eq!(alloc.allocate(BlockMeta::default()), None);
 
-    alloc.deallocate(unsafe { BlockAddr::new(1, BlockMeta::default()) });
+    alloc.deallocate_inner(unsafe { BlockAddr::new(1, BlockMeta::default()) }, true);
     assert_eq!(
         alloc.allocate(BlockMeta::default()),
         Some(unsafe { BlockAddr::new(1, BlockMeta::default()) })
@@ -402,7 +404,7 @@ fn allocator_test() {
     assert_eq!(alloc.allocate(BlockMeta::default()), None);
 
     for addr in 1023..2048 {
-        alloc.deallocate(unsafe { BlockAddr::new(addr, BlockMeta::default()) });
+        alloc.deallocate_inner(unsafe { BlockAddr::new(addr, BlockMeta::default()) }, true);
     }
 
     assert_eq!(alloc.levels.len(), 11);
@@ -428,4 +430,9 @@ fn allocator_test() {
     for level in 0..alloc.levels.len() {
         assert_eq!(alloc.levels[level], [0u64; 0].into());
     }
+}
+
+pub fn get_useable_size() -> NonZeroU64 {
+    NonZeroU64::new(ALLOC_USEABLE_SIZE.load(core::sync::atomic::Ordering::Relaxed))
+        .expect("ALLOC_USEABLE_SIZE expected to be initialsed")
 }

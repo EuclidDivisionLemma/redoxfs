@@ -3,6 +3,7 @@ use std::path::Path;
 use std::{env, fs, io, process, time};
 
 use redoxfs::{DiskFile, FileSystem};
+use runtime::SINGLE_THREADED;
 use termion::input::TermRead;
 use uuid::Uuid;
 
@@ -11,8 +12,10 @@ fn usage() -> ! {
     process::exit(1);
 }
 
-fn main() {
+#[pollster::main]
+async fn main() {
     env_logger::init();
+    SINGLE_THREADED.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let mut encrypt = false;
     let mut disk_path_opt = None;
@@ -91,20 +94,23 @@ fn main() {
     let ctime = time::SystemTime::now()
         .duration_since(time::UNIX_EPOCH)
         .unwrap();
-    match pollster::block_on(FileSystem::create_reserved(
+    match FileSystem::create_reserved(
         disk,
         password_opt.as_ref().map(|x| x.as_bytes()),
         &bootloader,
         ctime.as_secs(),
         ctime.subsec_nanos(),
-    )) {
+    )
+    .await
+    {
         Ok(filesystem) => {
-            let uuid = Uuid::from_bytes(filesystem.header.uuid());
+            let header = filesystem.header.read().await;
+            let uuid = Uuid::from_bytes(header.uuid());
             eprintln!(
                 "redoxfs-mkfs: created filesystem on {}, reserved {} blocks, size {} MB, uuid {}",
                 disk_path,
                 filesystem.reserved_blocks(),
-                filesystem.header.size() / 1000 / 1000,
+                header.size() / 1000 / 1000,
                 uuid.hyphenated()
             );
         }

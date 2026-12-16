@@ -139,7 +139,7 @@ enum DiskId {
     Uuid(Uuid),
 }
 
-fn filesystem_by_path(
+async fn filesystem_by_path(
     path: &str,
     block_opt: Option<u64>,
     log_errors: bool,
@@ -208,17 +208,12 @@ fn filesystem_by_path(
         };
 
         let disk = DiskCache::new(disk);
-        match pollster::block_on(redoxfs::FileSystem::open(
-            disk,
-            password_opt.as_deref(),
-            block_opt,
-            true,
-        )) {
+        match redoxfs::FileSystem::open(disk, password_opt.as_deref(), block_opt, true).await {
             Ok(filesystem) => {
                 log::debug!(
                     "opened filesystem on {} with uuid {}",
                     path,
-                    Uuid::from_bytes(filesystem.header.uuid()).hyphenated()
+                    Uuid::from_bytes(filesystem.header.read().await.uuid()).hyphenated()
                 );
 
                 return Some((path.to_string(), filesystem));
@@ -242,7 +237,7 @@ fn filesystem_by_path(
 }
 
 #[cfg(not(target_os = "redox"))]
-fn filesystem_by_uuid(
+async fn filesystem_by_uuid(
     _uuid: &Uuid,
     _block_opt: Option<u64>,
 ) -> Option<(String, FileSystem<DiskCache<DynDisk>>)> {
@@ -250,7 +245,7 @@ fn filesystem_by_uuid(
 }
 
 #[cfg(target_os = "redox")]
-fn filesystem_by_uuid(
+async fn filesystem_by_uuid(
     uuid: &Uuid,
     block_opt: Option<u64>,
 ) -> Option<(String, FileSystem<DiskCache<DynDisk>>)> {
@@ -277,9 +272,10 @@ fn filesystem_by_uuid(
                                             {
                                                 log::debug!("found path {}", path);
                                                 if let Some((path, filesystem)) =
-                                                    filesystem_by_path(&path, block_opt, true)
+                                                    filesystem_by_path(&path, block_opt, true).await
                                                 {
-                                                    if &filesystem.header.uuid() == uuid.as_bytes()
+                                                    if &filesystem.header.read().await.uuid()
+                                                        == uuid.as_bytes()
                                                     {
                                                         log::debug!(
                                                             "filesystem on {} matches uuid {}",
@@ -316,7 +312,7 @@ fn filesystem_by_uuid(
     None
 }
 
-fn daemon(
+async fn daemon(
     disk_id: &DiskId,
     mountpoint: &str,
     block_opt: Option<u64>,
@@ -325,8 +321,8 @@ fn daemon(
     setsig();
 
     let filesystem_opt = match *disk_id {
-        DiskId::Path(ref path) => filesystem_by_path(path, block_opt, true),
-        DiskId::Uuid(ref uuid) => filesystem_by_uuid(uuid, block_opt),
+        DiskId::Path(ref path) => filesystem_by_path(path, block_opt, true).await,
+        DiskId::Uuid(ref uuid) => filesystem_by_uuid(uuid, block_opt).await,
     };
 
     if let Some((path, filesystem)) = filesystem_opt {
@@ -368,7 +364,8 @@ fn daemon(
     process::exit(1);
 }
 
-fn main() {
+#[pollster::main]
+async fn main() {
     env_logger::init();
     unsafe {
         if libc::setpriority(libc::PRIO_PROCESS, 0, -10) == -1 {
@@ -432,7 +429,7 @@ fn main() {
             if pid == 0 {
                 drop(read);
 
-                daemon(&disk_id, &mountpoint, block_opt, Some(write));
+                daemon(&disk_id, &mountpoint, block_opt, Some(write)).await;
             } else if pid > 0 {
                 drop(write);
 
@@ -451,6 +448,6 @@ fn main() {
         }
     } else {
         log::info!("running in foreground");
-        daemon(&disk_id, &mountpoint, block_opt, None);
+        daemon(&disk_id, &mountpoint, block_opt, None).await;
     }
 }

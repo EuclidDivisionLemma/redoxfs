@@ -1,8 +1,9 @@
+use std::collections::HashSet;
+
 use aes::Aes128;
 use alloc::{collections::VecDeque, sync::Arc, vec};
-use concurrent_queue::ConcurrentQueue;
 use dashmap::DashMap;
-use runtime::{RequestStatus, Shard};
+use runtime::Shard;
 use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::Xts128;
 
@@ -13,9 +14,6 @@ use crate::{
     RECORD_SIZE, Transaction,
 };
 
-pub static GLOBAL_REQUEST_QUEUE: ConcurrentQueue<MasterThreadRequest> =
-    ConcurrentQueue::unbounded();
-
 fn compress_cache() -> Vec<u8> {
     vec![0; lz4_flex::block::get_maximum_output_size(RECORD_SIZE as usize)]
 }
@@ -23,12 +21,12 @@ fn compress_cache() -> Vec<u8> {
 /// A file system
 pub struct FileSystem<D: Disk> {
     //TODO: make private
-    pub disk: D,
+    pub disk: Arc<async_lock::Mutex<D>>,
     //TODO: make private
     block: u64,
     //TODO: make private
-    pub header: Header,
-    pub(crate) allocator: Allocator,
+    pub header: Arc<async_lock::RwLock<Header>>,
+    pub(crate) allocator: Arc<async_lock::Mutex<Allocator>>,
     pub(crate) compress_cache: Vec<u8>,
     // todo: use a lock-free concurrent map
     pub node_usages: Arc<DashMap<u32, u64>>,
@@ -48,9 +46,7 @@ impl<D: Disk> FileSystem<D> {
             unsafe {
                 disk.read_at(ring_block, &mut header).await?;
             }
-            unsafe {
-                crate::header::set_committed_header(0, header).await;
-            }
+
             // Skip invalid headers
             if !header.valid() {
                 continue;
@@ -101,10 +97,10 @@ impl<D: Disk> FileSystem<D> {
             let size = disk.size().unwrap().div_ceil(BLOCK_SIZE);
 
             let mut fs = FileSystem {
-                disk,
+                disk: Arc::new(async_lock::Mutex::new(disk)),
                 block,
-                header,
-                allocator: Allocator::default(),
+                header: Arc::new(async_lock::RwLock::new(header)),
+                allocator: Arc::new(async_lock::Mutex::new(Allocator::default())),
                 compress_cache: compress_cache(),
                 node_usages: Arc::new(DashMap::new()),
                 disk_size: size,
@@ -133,12 +129,11 @@ impl<D: Disk> FileSystem<D> {
         Self::create_reserved(disk, password_opt, &[], ctime, ctime_nsec).await
     }
 
-    /// SAFETY: Should be only called once
-    pub unsafe fn clone(&mut self) -> Self {
+    pub fn clone(&mut self) -> Self {
         Self {
             disk: self.disk.clone(),
             block: self.block,
-            header: self.header,
+            header: self.header.clone(),
             allocator: self.allocator.clone(),
             compress_cache: self.compress_cache.clone(),
             node_usages: self.node_usages.clone(),
@@ -203,18 +198,24 @@ impl<D: Disk> FileSystem<D> {
         let size = disk.size().unwrap().div_ceil(BLOCK_SIZE);
 
         let mut fs = FileSystem {
-            disk,
+            disk: Arc::new(async_lock::Mutex::new(disk)),
             block: block_offset,
-            header,
-            allocator: Allocator::default(),
+            header: Arc::new(async_lock::RwLock::new(header)),
+            allocator: Arc::new(async_lock::Mutex::new(Allocator::default())),
             compress_cache: compress_cache(),
             node_usages: Arc::new(DashMap::new()),
             disk_size: size,
         };
 
         // Write header generation zero
-        let count = unsafe { fs.disk.write_at(fs.block, &fs.header).await? };
-        if count != core::mem::size_of_val(&fs.header) {
+        let count = unsafe {
+            fs.disk
+                .lock()
+                .await
+                .write_at(fs.block, &fs.header.read().await)
+                .await?
+        };
+        if count != size_of::<Header>() {
             // Wrote wrong number of bytes
             #[cfg(feature = "log")]
             log::error!("CREATE: WRONG NUMBER OF BYTES");
@@ -267,7 +268,7 @@ impl<D: Disk> FileSystem<D> {
 
     /// Release unused nodes and squash allocation log, happens on mount (with cleanup) and unmount
     pub async fn cleanup(&mut self) -> Result<()> {
-        let mut tx = Transaction::new(self);
+        let mut tx = Transaction::new(self).await;
         tx.release_unused_nodes().await?;
         tx.commit(true).await
     }
@@ -277,19 +278,16 @@ impl<D: Disk> FileSystem<D> {
         &mut self,
         f: F,
     ) -> Result<T> {
-        let mut tx = Transaction::new(self);
+        let mut tx = Transaction::new(self).await;
         let t = f(&mut tx).await?;
+
         tx.commit(false).await?;
         Ok(t)
     }
 
-    pub fn allocator(&self) -> &Allocator {
-        &self.allocator
-    }
-
     /// Unsafe as it can corrupt the filesystem
-    pub unsafe fn allocator_mut(&mut self) -> &mut Allocator {
-        &mut self.allocator
+    pub async fn allocator(&self) -> async_lock::MutexGuard<'_, Allocator> {
+        self.allocator.lock().await
     }
 
     /// Reset allocator to state stored on disk
@@ -297,7 +295,7 @@ impl<D: Disk> FileSystem<D> {
     /// # Safety
     /// Unsafe, it must only be called when opening the filesystem
     async unsafe fn reset_allocator(&mut self) -> Result<()> {
-        self.allocator = Allocator::default();
+        *self.allocator.lock().await = Allocator::default();
 
         // To avoid having to update all prior alloc blocks, there is only a previous pointer
         // This means we need to roll back all allocations. Currently we do this by reading the
@@ -314,6 +312,7 @@ impl<D: Disk> FileSystem<D> {
         })
         .await?;
 
+        let mut allocator = self.allocator.lock().await;
         for alloc in allocs {
             for entry in alloc.data().entries.iter() {
                 let index = entry.index();
@@ -323,21 +322,18 @@ impl<D: Disk> FileSystem<D> {
                         //TODO: replace assert with error?
                         let addr =
                             unsafe { BlockAddr::new(index + i as u64, BlockMeta::default()) };
-                        assert_eq!(self.allocator.allocate_exact(addr), Some(addr));
+                        assert_eq!(allocator.allocate_exact(addr), Some(addr));
                     }
                 } else {
                     for i in 0..count {
                         let addr =
                             unsafe { BlockAddr::new(index + i as u64, BlockMeta::default()) };
-                        self.allocator.deallocate(addr);
+                        allocator.deallocate_inner(addr, true);
                     }
                 }
             }
         }
 
-        unsafe {
-            crate::allocator::set_committed_allocator_state(0, self.allocator.clone()).await;
-        }
         Ok(())
     }
 
@@ -522,6 +518,8 @@ impl<D: Disk> FileSystem<D> {
         let gen_block = generation % HEADER_RING;
         unsafe {
             self.disk
+                .lock()
+                .await
                 .write_at(self.reserved_blocks() + gen_block, &header)
                 .await?;
         }
@@ -548,8 +546,8 @@ impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
         Some(FileSystem::<D> {
             disk: self.fs.disk.clone(),
             block: self.fs.block,
-            header: self.fs.header,
-            allocator: Allocator::default(),
+            header: self.fs.header.clone(),
+            allocator: self.fs.allocator.clone(),
             compress_cache: Vec::new(),
             node_usages: self.fs.node_usages.clone(),
             disk_size: self.fs.disk_size,
@@ -615,22 +613,13 @@ pub mod encryption {
     }
 }
 
-pub enum MasterThreadRequest {
-    AllocateBlocks {
-        meta: BlockMeta,
-        status: Arc<RequestStatus<BlockAddr>>,
-    },
-    // todo: add more for syncing allocator and header
-}
-
-unsafe impl Send for MasterThreadRequest {}
-
+#[derive(Debug)]
 pub enum WriteCacheElementType {
     Write(Vec<u8>),
     CoW {
-        old_addr: BlockAddr,
+        position: runtime::TreeDataPosition,
         tree_level: u8,
-        index: usize,
+        indices: HashSet<usize>,
         data: Vec<u8>,
     },
 }
@@ -640,9 +629,9 @@ impl WriteCacheElementType {
         match self {
             WriteCacheElementType::Write(data) => data,
             WriteCacheElementType::CoW {
-                old_addr: _,
+                position: _,
                 tree_level: _,
-                index: _,
+                indices: _,
                 data,
             } => data,
         }

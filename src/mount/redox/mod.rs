@@ -1,20 +1,21 @@
+use alloc::sync::Arc;
 use concurrent_queue::ConcurrentQueue;
 use core::sync::atomic::AtomicBool;
 use futures_lite::future::yield_now;
+use pollster::block_on;
 use redox_scheme::{
     Request, RequestKind, Response, SignalBehavior, Socket,
     scheme::{SchemeAsync, SchemeState, SchemeSync},
 };
-use runtime::{NUM_SHARDS, Runtime, Shard, Sharded, THREAD_ID, THREADS_READY};
+use runtime::{
+    NUM_SHARDS, ONGOING_TRANSACTIONS, Runtime, Shard, Sharded, THREAD_ID, THREADS_READY,
+};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use syscall::{EAGAIN, ENOSPC, Error, Result};
 
-use crate::{
-    Disk, FileSystem, IS_UMT,
-    filesystem::{GLOBAL_REQUEST_QUEUE, MasterThreadRequest},
-};
+use crate::{Allocator, Disk, FileSystem, Header, IS_UMT, allocator::get_useable_size};
 
 use self::scheme::FileScheme;
 
@@ -28,6 +29,7 @@ pub static SCHEME_RESPONSE_QUEUE: ConcurrentQueue<Response> = ConcurrentQueue::u
 
 fn thread_main<D: Disk + Send + 'static>(mut scheme: FileScheme<D>, thread_id: usize) {
     THREAD_ID.with(|e| e.set(thread_id));
+    log::trace!("Thread {} starting", THREAD_ID.get());
 
     // normally this isn't okay. but since none of the current scheme calls make use of `SchemeState`,
     // it should be fine.
@@ -78,6 +80,7 @@ fn thread_main<D: Disk + Send + 'static>(mut scheme: FileScheme<D>, thread_id: u
                     unreachable!("Unbounded queue can't run out of space");
                 }
             }
+            log::trace!("Thread {} wrote reponse", THREAD_ID.get());
             yield_now().await;
         }
     };
@@ -138,7 +141,7 @@ fn thread_main<D: Disk + Send + 'static>(mut scheme: FileScheme<D>, thread_id: u
 async fn handle<D: Disk + Send + 'static>(
     mut shutdown: impl FnMut(),
     socket: &Socket,
-    scheme: &mut FileScheme<'_, D>,
+    allocator: Arc<async_lock::Mutex<Allocator>>,
 ) -> Result<()> {
     let mut shutdown = async || -> Result<()> {
         while IS_UMT.load(Ordering::Relaxed) == 0 {
@@ -153,6 +156,15 @@ async fn handle<D: Disk + Send + 'static>(
         while IS_UMT.load(Ordering::Relaxed) == 0 {
             match socket.next_request(SignalBehavior::Restart) {
                 Ok(Some(req)) => {
+                    log::trace!("Found request {:?}", req);
+
+                    if get_useable_size().get() < 20000000 {
+                        while ONGOING_TRANSACTIONS.load(Ordering::Relaxed) != 0 {
+                            yield_now().await;
+                        }
+                        let mut allocator = allocator.lock().await;
+                        allocator.recyle();
+                    }
                     SCHEME_REQUEST_QUEUE.push(req).unwrap();
                 }
                 Ok(None) => unreachable!(),
@@ -186,36 +198,16 @@ async fn handle<D: Disk + Send + 'static>(
         Ok(())
     };
 
-    let mut handle_requests = async || -> Result<()> {
-        loop {
-            match GLOBAL_REQUEST_QUEUE.pop() {
-                Ok(req) => handle_req(req, scheme.fs.get_mut()).await,
-                Err(concurrent_queue::PopError::Closed) => unreachable!(),
-                Err(concurrent_queue::PopError::Empty) => {
-                    if ALL_THREADS_SHUTDOWN.load(Ordering::Relaxed) {
-                        break;
-                    } else {
-                        yield_now().await;
-                    }
-                }
-            }
-            yield_now().await;
-        }
-        Ok(())
-    };
-
     let executor = smol::LocalExecutor::new();
 
     let jh0 = executor.spawn(put_requests());
     let jh1 = executor.spawn(shutdown());
     let jh2 = executor.spawn(pull_responses());
-    let jh3 = executor.spawn(handle_requests());
 
     let f = async || -> Result<()> {
         jh1.await?;
         jh0.await?;
         jh2.await?;
-        jh3.await?;
         Ok(())
     };
     executor.run(f()).await?;
@@ -238,8 +230,8 @@ where
     THREAD_ID.set(usize::MAX);
     let hw_info = runtime::hw::init();
 
-    if hw_info.cpuset().entries().count() < 3 {
-        log::error!("RedoxFS needs at least 3 CPUs to work");
+    if hw_info.cpuset().entries().count() < 2 {
+        log::error!("RedoxFS needs at least 2 CPUs to work");
         std::process::exit(-1);
     }
     let num_shards = hw_info.cpuset().entries().count() - 1;
@@ -253,7 +245,8 @@ where
     let scheme_name = format!("{}", mountpoint.display());
     let mounted_path = format!("/scheme/{}", mountpoint.display());
 
-    let master_fs = Sharded::new(unsafe { filesystem.clone() });
+    let master_fs = Sharded::new(filesystem.clone());
+    let allocator = master_fs.allocator.clone();
 
     let mut shards = filesystem.shards(num_shards).map(|e| Sharded::new(e));
 
@@ -269,18 +262,10 @@ where
     let res = callback(Path::new(&mounted_path));
     runtime.start_threads(thread_main);
     THREADS_READY.store(true, Ordering::SeqCst);
-    futures_lite::future::block_on(handle::<D>(|| runtime.end_threads(), &socket, &mut scheme))?;
+    futures_lite::future::block_on(handle::<D>(|| runtime.end_threads(), &socket, allocator))?;
 
     // Cleanup on unmount
     futures_lite::future::block_on(scheme.fs.cleanup())?;
 
     Ok(res)
-}
-
-async fn handle_req<D: Disk>(req: MasterThreadRequest, fs: &mut FileSystem<D>) {
-    match req {
-        MasterThreadRequest::AllocateBlocks { meta, status } => {
-            status.finish(unsafe { fs.allocator_mut().allocate(meta).ok_or(Error::new(ENOSPC)) })
-        }
-    }
 }

@@ -2,11 +2,14 @@ use std::{env, path::Path, process};
 
 use humansize::{BINARY, DECIMAL, format_size};
 use redoxfs::{BlockAddr, BlockMeta, Disk, DiskFile, FileSystem};
+use runtime::SINGLE_THREADED;
 use uuid::Uuid;
 
 async fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(), String> {
     let disk_size = fs
         .disk
+        .lock()
+        .await
         .size()
         .map_err(|err| format!("failed to read disk size: {}", err))?;
 
@@ -36,7 +39,7 @@ async fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(),
     .await
     .map_err(|err| format!("failed to read alloc log: {}", err))?;
 
-    let old_size = fs.header.size();
+    let old_size = fs.header.read().await.size();
     let min_size = if let Some(entry) = last_free {
         entry.index() * redoxfs::BLOCK_SIZE
     } else {
@@ -109,7 +112,7 @@ async fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(),
 
     // Allocate or deallocate blocks as needed
     unsafe {
-        let allocator = fs.allocator_mut();
+        let mut allocator = fs.allocator().await;
         for index in start..end {
             if shrink {
                 //TODO: replace assert with error?
@@ -136,8 +139,10 @@ async fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(),
     .map_err(|err| format!("transaction failed: {}", err))
 }
 
-fn main() {
+#[pollster::main]
+async fn main() {
     env_logger::init();
+    SINGLE_THREADED.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let mut args = env::args().skip(1);
 
@@ -162,7 +167,7 @@ fn main() {
         }
     };
 
-    let mut fs = match pollster::block_on(FileSystem::open(disk, None, None, true)) {
+    let mut fs = match FileSystem::open(disk, None, None, true).await {
         Ok(fs) => fs,
         Err(err) => {
             eprintln!(
@@ -173,7 +178,7 @@ fn main() {
         }
     };
 
-    match pollster::block_on(resize(&mut fs, size_arg)) {
+    match resize(&mut fs, size_arg).await {
         Ok(()) => {}
         Err(err) => {
             eprintln!(
@@ -184,9 +189,10 @@ fn main() {
         }
     }
 
-    let uuid = Uuid::from_bytes(fs.header.uuid());
-    let size = fs.header.size();
-    let free = fs.allocator().free() * redoxfs::BLOCK_SIZE;
+    let header = fs.header.read().await;
+    let uuid = Uuid::from_bytes(header.uuid());
+    let size = header.size();
+    let free = fs.allocator().await.free() * redoxfs::BLOCK_SIZE;
     let used = size - free;
     println!("redoxfs-resize: resized filesystem on {}", disk_path);
     println!("\tuuid: {}", uuid.hyphenated());

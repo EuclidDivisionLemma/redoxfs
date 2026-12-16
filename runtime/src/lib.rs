@@ -11,7 +11,8 @@ pub mod hw;
 mod runner;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, LazyCell},
+    num::NonZeroU64,
     ops::{Deref, DerefMut},
     slice,
     sync::{
@@ -21,8 +22,10 @@ use std::{
 };
 
 use futures_lite::future::yield_now;
+use patricia_tree::{GenericPatriciaSet, PatriciaMap, PatriciaSet};
 pub use runner::{Receiver, Runtime, Sender};
 
+use smol_str::SmolStr;
 use syscall::error::Result;
 
 use crate::hw::Bitset;
@@ -234,84 +237,130 @@ impl<T: Copy> RequestStatus<T> {
 
 pub const BLOCK_SIZE: usize = 4096;
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum TreeDataPosition {
+    L3,
+    L2(usize),
+    L1(usize, usize),
+    L0(usize, usize, usize),
+}
+
+impl TreeDataPosition {
+    pub fn level(&self) -> u8 {
+        match self {
+            TreeDataPosition::L3 => 3,
+            TreeDataPosition::L2(_) => 2,
+            TreeDataPosition::L1(_, _) => 1,
+            TreeDataPosition::L0(_, _, _) => 0,
+        }
+    }
+
+    pub fn indices(&self) -> (Option<usize>, Option<usize>, Option<usize>) {
+        match *self {
+            TreeDataPosition::L3 => (None, None, None),
+            TreeDataPosition::L2(i3) => (Some(i3), None, None),
+            TreeDataPosition::L1(i3, i2) => (Some(i3), Some(i2), None),
+            TreeDataPosition::L0(i3, i2, i1) => (Some(i3), Some(i2), Some(i1)),
+        }
+    }
+
+    pub fn is_parent(&self, possible_child: Self) -> bool {
+        match *self {
+            TreeDataPosition::L3 => possible_child.level() == 2,
+            TreeDataPosition::L2(i3) => {
+                possible_child.level() == 1
+                    && possible_child.indices().0.expect("Level 2 must have i3") == i3
+            }
+            TreeDataPosition::L1(i3, i2) => {
+                if possible_child.level() != 0 {
+                    return false;
+                }
+                let (child_i3, child_i2) = (
+                    possible_child.indices().0.expect("Level 1 must have i3"),
+                    possible_child.indices().1.expect("Level 1 must have i3"),
+                );
+                i3 == child_i3 && i2 == child_i2
+            }
+            TreeDataPosition::L0(_, _, _) => unimplemented!("cannot check parentage"),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct TreeData {
-    new_id: u64,
-    old_id: u64,
+    indices: Option<TreeDataPosition>,
     data: [u8; BLOCK_SIZE],
 }
 
 impl Default for TreeData {
     fn default() -> Self {
         Self {
-            new_id: Default::default(),
-            old_id: Default::default(),
+            indices: None,
             data: [0u8; BLOCK_SIZE],
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct CowShot {
-    l0: TreeData,
-    l1: TreeData,
-    l2: TreeData,
-    l3: TreeData,
+    l0: Vec<TreeData>,
+    l1: Vec<TreeData>,
+    l2: Vec<TreeData>,
+    l3: Vec<TreeData>,
 }
 
 impl CowShot {
-    pub fn compare_and_replace(&self, level: u8, other: &mut [u8], other_id: u64) {
-        let tree_data = match level {
+    pub fn compare_and_replace(
+        &mut self,
+        level: u8,
+        other: &mut [u8],
+        other_indices: TreeDataPosition,
+    ) -> bool {
+        assert!(level == other_indices.level());
+        let tree_nodes = match level {
             0 => &self.l0,
             1 => &self.l1,
             2 => &self.l2,
             3 => &self.l3,
             _ => unreachable!(),
         };
-
-        if tree_data.old_id == other_id {
-            other.copy_from_slice(tree_data.data.as_slice());
+        // there can only be one tree node at level 3 which is the root node
+        if level == 3 {
+            assert!(tree_nodes.len() == 1);
         }
+
+        for tree_node in tree_nodes {
+            let Some(indices) = tree_node.indices else {
+                unreachable!("Tree data indices must be initialised")
+            };
+
+            if indices == other_indices {
+                other.copy_from_slice(tree_node.data.as_slice());
+                return true;
+            }
+        }
+
+        false
     }
 
-    pub fn set_data(&mut self, level: u8, data: &mut [u8], ids: (u64, u64)) {
-        let tree_data = match level {
+    pub fn set_data(&mut self, level: u8, data: &[u8], indices: TreeDataPosition) {
+        assert!(level == indices.level());
+
+        let tree_nodes = match level {
             0 => &mut self.l0,
             1 => &mut self.l1,
             2 => &mut self.l2,
             3 => &mut self.l3,
             _ => unreachable!(),
         };
-        tree_data.data.copy_from_slice(data);
-        tree_data.old_id = ids.0;
-        tree_data.new_id = ids.1;
+        let node = tree_nodes.push_mut(TreeData {
+            indices: Some(indices),
+            data: [0u8; BLOCK_SIZE],
+        });
+
+        node.data.copy_from_slice(data);
     }
 }
 
-pub static CURRENTLY_COMMITTING_TRANSACTION: AtomicU64 = AtomicU64::new(0);
-static mut PREVIOUS_COWSHOT: Option<CowShot> = None;
-
-pub async fn with_previous_cowshot<T>(
-    txid: u64,
-    mut f: impl AsyncFnMut(Option<&CowShot>) -> T,
-) -> T {
-    check_access(txid);
-
-    #[allow(static_mut_refs)]
-    f(unsafe { PREVIOUS_COWSHOT.as_ref() }).await
-}
-
-/// __SAFETY__: This must not be called inside the closure passed to [`with_previous_cowshot`]
-pub unsafe fn update_cowshot(txid: u64, cowshot: CowShot) {
-    check_access(txid);
-
-    #[allow(static_mut_refs)]
-    unsafe {
-        PREVIOUS_COWSHOT = Some(cowshot);
-    }
-}
-
-pub fn check_access(txid: u64) {
-    if CURRENTLY_COMMITTING_TRANSACTION.load(std::sync::atomic::Ordering::Acquire) != txid {
-        unreachable!("Non-committing transactions aren't allowed to access committed data");
-    }
-}
+pub static SINGLE_THREADED: AtomicBool = AtomicBool::new(false);
+pub static ONGOING_TRANSACTIONS: AtomicU64 = AtomicU64::new(0);

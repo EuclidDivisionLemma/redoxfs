@@ -4,10 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
 use redoxfs::{DiskFile, FileSystem, clone};
+use runtime::SINGLE_THREADED;
 use uuid::Uuid;
 
-fn main() {
+#[pollster::main]
+async fn main() {
     env_logger::init();
+    SINGLE_THREADED.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let mut args = env::args().skip(1);
 
@@ -46,7 +49,7 @@ fn main() {
         }
     };
 
-    let mut fs_old = match pollster::block_on(FileSystem::open(disk_old, None, None, false)) {
+    let mut fs_old = match FileSystem::open(disk_old, None, None, false).await {
         Ok(fs) => fs,
         Err(err) => {
             println!(
@@ -92,13 +95,15 @@ fn main() {
     };
 
     let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let mut fs = match pollster::block_on(FileSystem::create_reserved(
+    let mut fs = match FileSystem::create_reserved(
         disk,
         None,
         &bootloader,
         ctime.as_secs(),
         ctime.subsec_nanos(),
-    )) {
+    )
+    .await
+    {
         Ok(fs) => fs,
         Err(err) => {
             println!(
@@ -109,8 +114,8 @@ fn main() {
         }
     };
 
-    let size_old = fs_old.header.size();
-    let free_old = fs_old.allocator().free() * redoxfs::BLOCK_SIZE;
+    let size_old = fs_old.header.read().await.size();
+    let free_old = fs_old.allocator().await.free() * redoxfs::BLOCK_SIZE;
     let used_old = size_old - free_old;
     let mut last_percent = 0;
     let clone_res = clone(&mut fs_old, &mut fs, move |used| {
@@ -126,7 +131,7 @@ fn main() {
         }
     });
     eprintln!();
-    match pollster::block_on(clone_res) {
+    match clone_res.await {
         Ok(()) => (),
         Err(err) => {
             println!(
@@ -137,9 +142,10 @@ fn main() {
         }
     }
 
-    let uuid = Uuid::from_bytes(fs.header.uuid());
-    let size = fs.header.size();
-    let free = fs.allocator().free() * redoxfs::BLOCK_SIZE;
+    let header = fs.header.read().await;
+    let uuid = Uuid::from_bytes(header.uuid());
+    let size = header.size();
+    let free = fs.allocator().await.free() * redoxfs::BLOCK_SIZE;
     let used = size - free;
     println!("redoxfs-clone: created filesystem on {}", disk_path,);
     println!("\treserved: {} blocks", fs.reserved_blocks());

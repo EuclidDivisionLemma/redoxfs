@@ -7,6 +7,9 @@ edition = "2024"
 redox_syscall = "0.10.0"
 concurrent-queue = "2.5.0"
 futures-lite = "2.7.0"
+async-lock = "3.5.0"
+patricia_tree = "0.10.2"
+smol_str = "0.3.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32.0", features = ["sched"] }

@@ -214,7 +214,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
         Err(Error::new(ELOOP))
     }
 
-    async fn open(
+    pub async fn open(
         &mut self,
         url: RedoxReference<'_>,
         flags: usize,
@@ -230,7 +230,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
         flags: usize,
         ctx: &CallerCtx,
     ) -> Result<OpenResult> {
-        let mut tx = Transaction::new(&mut self.fs);
+        let mut tx = Transaction::new(&mut self.fs).await;
 
         let CallerCtx { uid, gid, .. } = *ctx;
 
@@ -1278,8 +1278,8 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
             .with_resource(async |_| {})
             .await?;
         stat.f_bsize = BLOCK_SIZE as u32;
-        stat.f_blocks = self.fs.header.size() / (stat.f_bsize as u64);
-        stat.f_bfree = self.fs.allocator().free();
+        stat.f_blocks = self.fs.header.read().await.size() / (stat.f_bsize as u64);
+        stat.f_bfree = self.fs.allocator().await.free();
         stat.f_bavail = stat.f_bfree;
 
         Ok(())

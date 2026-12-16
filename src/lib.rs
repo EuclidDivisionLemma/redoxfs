@@ -9,7 +9,7 @@
 
 extern crate alloc;
 
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 // The alloc log grows by 1 block about every 21 generations
 pub const ALLOC_GC_THRESHOLD: u64 = 1024;
@@ -70,3 +70,6 @@ mod unmount;
 
 #[cfg(all(feature = "std", test))]
 mod tests;
+
+pub use runtime::SINGLE_THREADED;
+pub use runtime::THREADS_READY;

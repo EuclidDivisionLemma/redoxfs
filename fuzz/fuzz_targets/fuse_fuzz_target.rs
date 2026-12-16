@@ -113,12 +113,12 @@ struct TestCase {
 
 /// Creates the disk for backing the Redoxfs.
 fn create_disk(temp_path: &Path, disk_size: u64) -> DiskSparse {
-    let disk_path = temp_path.join("disk.img");
-    DiskSparse::create(disk_path, disk_size).unwrap()
+    let disk_path = temp_path.join("disk.img").to_path_buf();
+    DiskSparse::create(&disk_path, disk_size).unwrap()
 }
 
 /// Creates an empty Redoxfs.
-fn create_redoxfs(disk: DiskSparse, reserved_size: u64) -> bool {
+async fn create_redoxfs(disk: DiskSparse, reserved_size: u64) -> bool {
     let password = None;
     let reserved = vec![0; reserved_size as usize];
     let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -129,17 +129,20 @@ fn create_redoxfs(disk: DiskSparse, reserved_size: u64) -> bool {
         ctime.as_secs(),
         ctime.subsec_nanos(),
     )
+    .await
     .is_ok()
 }
 
 /// Mounts an existing Redoxfs, runs the callback and performs the unmount.
-fn with_redoxfs_mount<F>(temp_path: &Path, disk: DiskSparse, cleanup: bool, callback: F)
+async fn with_redoxfs_mount<F>(temp_path: &Path, disk: DiskSparse, cleanup: bool, callback: F)
 where
     F: FnOnce(&Path) + Send + 'static,
 {
     let password = None;
     let block = None;
-    let mut fs = FileSystem::open(disk, password, block, cleanup).unwrap();
+    let mut fs = FileSystem::open(disk, password, block, cleanup)
+        .await
+        .unwrap();
 
     let mount_path = temp_path.join("mount");
     fs::create_dir_all(&mount_path).unwrap();
@@ -307,7 +310,7 @@ fuzz_target!(|test_case: TestCase| -> Corpus {
     #[cfg(feature = "log")]
     eprintln!("create fs");
     let disk = create_disk(temp_dir.path(), test_case.disk_size);
-    if !create_redoxfs(disk, test_case.reserved_size) {
+    if !pollster::block_on(create_redoxfs(disk, test_case.reserved_size)) {
         // File system creation failed (e.g., due to insufficient space) so we bail out, still
         // exercising this code path is useful.
         return Corpus::Keep;
@@ -315,7 +318,11 @@ fuzz_target!(|test_case: TestCase| -> Corpus {
 
     for mount_seq in test_case.mount_sequences.iter() {
         #[cfg(feature = "log")]
-        eprintln!("mount fs: path {:?}, size{}", temp_dir.path(), test_case.disk_size);
+        eprintln!(
+            "mount fs: path {:?}, size{}",
+            temp_dir.path(),
+            test_case.disk_size
+        );
 
         let disk = create_disk(temp_dir.path(), test_case.disk_size);
         let operations = mount_seq.operations.clone();

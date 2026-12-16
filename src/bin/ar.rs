@@ -4,10 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
 use redoxfs::{DiskFile, FileSystem, archive};
+use runtime::SINGLE_THREADED;
 use uuid::Uuid;
 
-fn main() {
+#[pollster::main]
+async fn main() {
     env_logger::init();
+    SINGLE_THREADED.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let mut args = env::args().skip(1);
 
@@ -61,15 +64,17 @@ fn main() {
     };
 
     let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    match pollster::block_on(FileSystem::create_reserved(
+    match FileSystem::create_reserved(
         disk,
         None,
         &bootloader,
         ctime.as_secs(),
         ctime.subsec_nanos(),
-    )) {
+    )
+    .await
+    {
         Ok(mut fs) => {
-            let size = match pollster::block_on(archive(&mut fs, &folder_path)) {
+            let size = match archive(&mut fs, &folder_path).await {
                 Ok(ok) => ok,
                 Err(err) => {
                     println!("redoxfs-ar: failed to archive {}: {}", folder_path, err);
@@ -77,7 +82,7 @@ fn main() {
                 }
             };
 
-            if let Err(err) = fs.disk.file.set_len(size) {
+            if let Err(err) = fs.disk.lock().await.file.set_len(size) {
                 println!(
                     "redoxfs-ar: failed to truncate {} to {}: {}",
                     disk_path, size, err
@@ -85,12 +90,12 @@ fn main() {
                 process::exit(1);
             }
 
-            let uuid = Uuid::from_bytes(fs.header.uuid());
+            let uuid = Uuid::from_bytes(fs.header.read().await.uuid());
             println!(
                 "redoxfs-ar: created filesystem on {}, reserved {} blocks, size {} MB, uuid {}",
                 disk_path,
                 fs.reserved_blocks(),
-                fs.header.size() / 1000 / 1000,
+                fs.header.read().await.size() / 1000 / 1000,
                 uuid.hyphenated()
             );
         }

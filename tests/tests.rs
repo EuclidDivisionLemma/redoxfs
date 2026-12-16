@@ -1,7 +1,9 @@
 use core::panic::AssertUnwindSafe;
 use redoxfs::{DirEntry, DiskMemory, DiskSparse, FileSystem, Node, TreePtr, unmount_path};
+use runtime::{SINGLE_THREADED, THREADS_READY};
+use syscall::EEXIST;
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::panic::catch_unwind;
 use std::path::Path;
 use std::process::Command;
@@ -37,14 +39,17 @@ async fn with_mounted<T, F>(callback: F) -> T
 where
     F: AsyncFnOnce(&Path) -> T + std::panic::UnwindSafe,
 {
+    SINGLE_THREADED.store(true, std::sync::atomic::Ordering::Release);
     let mount_path_o = format!("image{}", IMAGE_SEQ.fetch_add(1, Relaxed));
     let mount_path = mount_path_o.clone();
 
     let res = with_redoxfs(async move |fs| {
         // At redox, we mount on /scheme/ path, no need an empty dir
         if cfg!(not(target_os = "redox")) {
-            if !Path::new(&mount_path).exists() {
-                dbg!(fs::create_dir(dbg!(&mount_path))).unwrap();
+            if let Err(e) = dbg!(fs::create_dir(dbg!(&mount_path)))
+                && e.kind() == ErrorKind::AlreadyExists
+            {
+                Err::<(), _>(e).unwrap();
             }
         } else {
             //FIXME: cargo_bin is broken when cross compiling. This is redoxer specific workaround

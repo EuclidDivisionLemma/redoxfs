@@ -3,14 +3,18 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use concurrent_queue::ConcurrentQueue;
 use core::{
     cmp::min,
     mem,
     ops::{Deref, DerefMut, Mul},
-    sync::atomic::AtomicU64,
+    sync::atomic::{AtomicBool, AtomicU64},
 };
-use runtime::{CURRENTLY_COMMITTING_TRANSACTION, RequestStatus, THREAD_ID, THREADS_READY};
+use runtime::{
+    CowShot, ONGOING_TRANSACTIONS, RequestStatus, SINGLE_THREADED, THREAD_ID, THREADS_READY,
+    TreeDataPosition,
+};
+use smol::future::yield_now;
+use std::collections::{HashMap, HashSet};
 use syscall::error::{
     EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ERANGE, Error, Result,
 };
@@ -18,26 +22,15 @@ use syscall::error::{
 use crate::{
     ALLOC_GC_THRESHOLD, ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, BLOCK_SIZE,
     BlockAddr, BlockData, BlockLevel, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH,
-    DirEntry, DirList, Disk, DummyDisk, FileSystem, Header, Node, NodeFlags, NodeLevel,
-    NodeLevelData, RecordRaw, ReleaseList, TreeData, TreeList, TreePtr, allocator,
-    filesystem::{GLOBAL_REQUEST_QUEUE, MasterThreadRequest, WriteCacheElementType, encryption},
+    DirEntry, DirList, Disk, FileSystem, Header, Node, NodeFlags, NodeLevel, NodeLevelData,
+    RecordRaw, ReleaseList, TreeData, TreeList, TreePtr, allocator,
+    filesystem::{WriteCacheElementType, encryption},
     htree::{self, HTreeHash, HTreeNode, HTreePtr},
     tree::TREE_INSERTIONS,
 };
 
-static TRANSACTION_COUNTER: AtomicU64 = AtomicU64::new(0);
-static TRANSACTION_QUEUE: ConcurrentQueue<DeferredTransaction> = ConcurrentQueue::unbounded();
-static GLOBAL_TRANSACTION_LOCK: async_lock::Mutex<()> = async_lock::Mutex::new(());
-
-pub fn put_transaction<D: Disk + Send + 'static>(tx: Transaction<D>) {
-    let tx = DeferredTransaction {
-        allocator: tx.allocator,
-        header: tx.header,
-        dealloc: tx.deallocate,
-        write_cache: tx.write_cache,
-    };
-    TRANSACTION_QUEUE.push(tx).map_err(|_| ()).unwrap();
-}
+pub static GLOBAL_TRANSACTION_LOCK: async_lock::Mutex<Option<CowShot>> =
+    async_lock::Mutex::new(None);
 
 pub(crate) fn level_data(node: &TreeData<Node>) -> Result<&NodeLevelData> {
     node.data().level_data().ok_or_else(|| {
@@ -89,16 +82,20 @@ pub struct Transaction<'a, D: Disk> {
     pub header: Header,
     //TODO: make private
     pub header_changed: bool,
-    pub(crate) allocator: Allocator,
+    // todo: replace this with a lockless concurrent allocator
+    pub allocator: Arc<async_lock::Mutex<Allocator>>,
     allocator_log: VecDeque<AllocEntry>,
     deallocate: Vec<BlockAddr>,
     pub(crate) write_cache: BTreeMap<BlockAddr, WriteCacheElementType>,
-    id: u64,
+    /// Whether or not this transaction incremented [`TREE_INSERTIONS`].
+    /// Every transaction can increment it at most once.
+    pub skip_incremented: bool,
 }
 
 impl<'a, D: Disk> Transaction<'a, D> {
-    pub(crate) fn new(fs: &'a mut FileSystem<D>) -> Self {
-        let header = fs.header;
+    pub async fn new(fs: &'a mut FileSystem<D>) -> Self {
+        ONGOING_TRANSACTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let header = *fs.header.read().await;
         let allocator = fs.allocator.clone();
         Self {
             fs,
@@ -108,23 +105,34 @@ impl<'a, D: Disk> Transaction<'a, D> {
             allocator_log: VecDeque::new(),
             deallocate: Vec::new(),
             write_cache: BTreeMap::new(),
-            id: TRANSACTION_COUNTER.fetch_add(1, core::sync::atomic::Ordering::AcqRel),
+            skip_incremented: false,
         }
     }
 
     pub async fn commit(mut self, squash: bool) -> Result<()> {
-        #[allow(unused_variables)]
-        let guard = GLOBAL_TRANSACTION_LOCK.lock().await;
-        CURRENTLY_COMMITTING_TRANSACTION.store(self.id, core::sync::atomic::Ordering::Release);
+        let mut cowshot = GLOBAL_TRANSACTION_LOCK.lock().await;
 
-        self.sync(squash).await?;
-        self.fs.header = self.header;
-        self.fs.allocator = self.allocator.clone();
-        unsafe {
-            allocator::set_committed_allocator_state(self.id, self.allocator).await;
+        // change the alloc ptr to the latest one.
+        // this is important because the previous transaction may have changed the `alloc` ptr,
+        // deallocating the block. Since the allocator is arc-shared between all transactions,
+        // the present transaction may have re-used the same block for its own use.
+        // So reading the stale alloc ptr may cause an incorrect hash error.
+
+        // that is if the file system is not being created
+        if THREADS_READY.load(core::sync::atomic::Ordering::Acquire)
+            && !SINGLE_THREADED.load(core::sync::atomic::Ordering::Acquire)
+        {
+            self.header.alloc = self.fs.header.read().await.alloc;
         }
-        // todo: communicate changes to master (this can allow the master to reuse deallocated blocks
-        // avoiding ENOSPC in some cases)
+
+        self.sync_inner(squash, &mut cowshot).await?;
+        let mut header = self.fs.header.write().await;
+        *header = self.header;
+
+        if self.skip_incremented {
+            assert!(TREE_INSERTIONS.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) != 0);
+        }
+        ONGOING_TRANSACTIONS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -135,43 +143,41 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// Allocate a new block of size defined by `meta`, returning its address.
     /// - returns `Err(ENOSPC)` if a block of this size could not be alloated.
     /// - unsafe because order must be done carefully and changes must be flushed to disk
-    pub(crate) async unsafe fn allocate(
+    pub async unsafe fn allocate(
         &mut self,
         ctx: &mut dyn AllocCtx,
         meta: BlockMeta,
     ) -> Result<BlockAddr> {
-        if THREAD_ID.get() == usize::MAX {
-            return match self.allocator.allocate(meta) {
-                Some(addr) => {
-                    self.allocator_log.push_back(AllocEntry::allocate(addr));
-                    ctx.allocate(addr);
-                    Ok(addr)
-                }
-                None => Err(Error::new(ENOSPC)),
-            };
-        }
-        let status = Arc::new(RequestStatus::<BlockAddr>::new());
-        let req = MasterThreadRequest::AllocateBlocks {
-            meta,
-            status: status.clone(),
+        return match self.allocator.lock().await.allocate(meta) {
+            Some(addr) => {
+                self.allocator_log.push_back(AllocEntry::allocate(addr));
+                ctx.allocate(addr);
+                Ok(addr)
+            }
+            None => Err(Error::new(ENOSPC)),
         };
-        GLOBAL_REQUEST_QUEUE.push(req).map_err(|_| ()).unwrap();
-
-        let addr = status.result().await?;
-        ctx.allocate(addr);
-        Ok(addr)
     }
 
     /// Deallocate the given block.
     /// - unsafe because order must be done carefully and changes must be flushed to disk
     pub(crate) async unsafe fn deallocate(&mut self, ctx: &mut dyn AllocCtx, addr: BlockAddr) {
+        unsafe { self.deallocate_inner(ctx, addr, true).await }
+    }
+
+    pub(crate) async unsafe fn deallocate_inner(
+        &mut self,
+        ctx: &mut dyn AllocCtx,
+        addr: BlockAddr,
+        remove_from_write_cache: bool,
+    ) {
         //TODO: should we use some sort of not-null abstraction?
         assert!(!addr.is_null());
 
         // Remove from write_cache if it is there, since it no longer needs to be written
         //TODO: for larger blocks do we need to check for sub-blocks in here?
-        self.write_cache.remove(&addr);
-
+        if remove_from_write_cache {
+            self.write_cache.remove(&addr);
+        }
         // Search and remove the last matching entry in allocator_log
         let mut found = false;
         for i in (0..self.allocator_log.len()).rev() {
@@ -185,7 +191,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         if found {
             // Deallocate immediately since it is an allocation that was not needed
-            self.allocator.deallocate(addr);
+            self.allocator.lock().await.deallocate(addr);
         } else {
             // Deallocate later when syncing filesystem, to avoid re-use
             self.deallocate.push(addr);
@@ -216,40 +222,16 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// periodically be fully rebuilt using the state of `self.allocator`.
     /// This rebuild can be forced by setting `force_squash` to `true`.
     async fn sync_allocator(&mut self, force_squash: bool) -> Result<bool> {
-        if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) {
-            self.allocator =
-                allocator::with_committed_allocator_state(self.id, async |allocator| {
-                    let mut allocator = allocator.clone();
-                    for entry in &self.allocator_log {
-                        allocator
-                            .allocate_exact(unsafe {
-                                BlockAddr::new(
-                                    entry.index(),
-                                    BlockMeta::new(BlockLevel::for_bytes(
-                                        (entry.count() as u64).mul(BLOCK_SIZE),
-                                    )),
-                                )
-                            })
-                            .expect("Expected on-disk alloc state to be consistent");
-                    }
-
-                    for entry in &self.deallocate {
-                        allocator.deallocate(*entry);
-                    }
-
-                    allocator
-                })
-                .await;
-        }
-
         let mut prev_ptr = BlockPtr::default();
+        let allocator = self.allocator.clone();
         let should_gc = self.header.generation() % ALLOC_GC_THRESHOLD == 0
             && self.header.generation() >= ALLOC_GC_THRESHOLD
-            && self.allocator.free() > 0;
+            && allocator.lock().await.free() > 0;
         if force_squash || should_gc {
             // Clear and rebuild alloc log
             self.allocator_log.clear();
-            let levels = self.allocator.levels();
+            let guard = allocator.lock().await;
+            let levels = guard.levels();
             for level in (0..levels.len()).rev() {
                 let count = (1 << level) as i64;
                 'indexs: for &index in levels[level].iter() {
@@ -310,7 +292,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         // De-allocate old blocks (after allocation to prevent re-use)
         //TODO: optimize allocator log in memory
         while let Some(addr) = self.deallocate.pop() {
-            self.allocator.deallocate(addr);
+            allocator.lock().await.deallocate(addr);
             self.allocator_log.push_back(AllocEntry::deallocate(addr));
         }
 
@@ -335,6 +317,14 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
     /// Write all changes cached in this [`Transaction`] to disk.
     pub async fn sync(&mut self, force_squash: bool) -> Result<bool> {
+        self.sync_inner(force_squash, &mut None).await
+    }
+
+    pub async fn sync_inner(
+        &mut self,
+        force_squash: bool,
+        cowshot: &mut Option<CowShot>,
+    ) -> Result<bool> {
         self.sync_allocator(force_squash).await?;
         // Write all items in write cache
 
@@ -345,49 +335,111 @@ impl<'a, D: Disk> Transaction<'a, D> {
         }
 
         let mut new_cowshot = runtime::CowShot::default();
+        let mut upd = BTreeMap::new();
 
-        for (block_addr, r#type) in self.write_cache.iter_mut() {
-            let data = match r#type {
+        while let Some((block_addr, mut r#type)) = self.write_cache.pop_first() {
+            let mut data = match r#type {
                 WriteCacheElementType::Write(data) => data,
+
                 WriteCacheElementType::CoW {
-                    old_addr,
+                    position,
                     tree_level,
-                    index,
-                    data,
+                    ref indices,
+                    ref mut data,
                 } => {
-                    let new_addr = block_addr;
                     // the actual generic type doesnt matter as `TreeList` just contains ptrs
                     let tree_list = plain::from_bytes::<TreeList<()>>(data.as_slice())
                         .expect("byte buf and treelist should be inter-convertible");
-                    let old = tree_list.ptrs[*index];
+                    let old = indices
+                        .iter()
+                        .map(|index| (*index, tree_list.ptrs[*index]))
+                        .collect::<Vec<_>>();
 
-                    runtime::with_previous_cowshot(self.id, async |old_cowshot| {
-                        old_cowshot.map(|e| {
-                            e.compare_and_replace(
-                                *tree_level,
-                                data.as_mut_slice(),
-                                old_addr.index(),
-                            )
+                    if cowshot
+                        .as_mut()
+                        .map(|e| e.compare_and_replace(tree_level, data.as_mut_slice(), position))
+                        .unwrap_or(false)
+                    {
+                        let tree_list = plain::from_mut_bytes::<TreeList<()>>(data.as_mut_slice())
+                            .expect("byte buf and treelist should be inter-convertible");
+                        old.into_iter().for_each(|(index, ptr)| {
+                            tree_list.ptrs[index] = ptr;
+                            if tree_level == 0 {
+                                tree_list.set_branch_full(index, true);
+                            }
+                        });
+                    }
+
+                    upd.entry(tree_level)
+                        .and_modify(|v: &mut Vec<_>| {
+                            v.push((indices.clone(), block_addr, data.clone(), position))
                         })
-                    })
-                    .await;
+                        .or_insert(vec![(indices.clone(), block_addr, data.clone(), position)]);
 
-                    let tree_list = plain::from_mut_bytes::<TreeList<()>>(data.as_mut_slice())
-                        .expect("byte buf and treelist should be inter-convertible");
-                    tree_list.ptrs[*index] = old;
-
-                    new_cowshot.set_data(*tree_level, data, (old_addr.index(), new_addr.index()));
-
-                    data
+                    continue;
                 }
             };
-            encryption::redoxfs_encrypt(data, *block_addr);
+            encryption::redoxfs_encrypt(data.as_mut_slice(), block_addr);
             unsafe {
-                self.fs.disk.write_at(block_addr.index(), data).await?;
+                self.fs
+                    .disk
+                    .lock()
+                    .await
+                    .write_at(block_addr.index(), data.as_slice())
+                    .await?;
             }
         }
 
-        self.write_cache.clear();
+        // When the data is copied from cowshot, the checksum must be updated in all blocks
+        // above the current level.
+        let mut level = 0;
+        let num_cow_levels = upd.len();
+        assert!(num_cow_levels == 0 || num_cow_levels == 4);
+        if num_cow_levels != 0 {
+            let last_level_ptr = 'outer: loop {
+                let Some(v) = upd.remove(&level) else {
+                    unreachable!("CoW must copy all levels")
+                };
+                for (_, new_addr, data, position) in v {
+                    new_cowshot.set_data(level, &data, position);
+
+                    let this_level = BlockData::new(new_addr, data);
+                    let this_level_ptr = this_level.create_ptr();
+                    unsafe {
+                        self.fs
+                            .disk
+                            .lock()
+                            .await
+                            .write_at(this_level.addr().index(), this_level.data())
+                            .await?;
+                    }
+
+                    if level as usize == num_cow_levels - 1 {
+                        break 'outer unsafe { this_level_ptr.cast() };
+                    }
+
+                    let next_level_v = upd.get_mut(&(level + 1)).expect("CoW must copy all levels");
+
+                    let (next_level_indices, _, next_level_data, _) = next_level_v
+                        .iter_mut()
+                        .find(|(_, _, _, next_level_position)| {
+                            next_level_position.is_parent(position)
+                        })
+                        .expect("l");
+                    let next_level_data = plain::from_mut_bytes::<TreeList<()>>(next_level_data)
+                        .expect("byte buf and tree list must be interconvertible");
+                    let correct_index = next_level_indices
+                        .iter()
+                        .find(|index| next_level_data.ptrs[**index].addr() == this_level_ptr.addr())
+                        .expect("correct index must be found");
+                    next_level_data.ptrs[*correct_index] = unsafe { this_level_ptr.cast() };
+                }
+                level += 1;
+            };
+            self.header.tree = last_level_ptr;
+        };
+
+        assert!(self.write_cache.is_empty());
 
         // Do nothing if there are no changes to write.
         //
@@ -397,10 +449,6 @@ impl<'a, D: Disk> Transaction<'a, D> {
             return Ok(false);
         }
 
-        crate::header::with_committed_header(self.id, async |header| {
-            self.header.generation = header.generation
-        })
-        .await;
         // Update header to next generation
         let generation = self.header.update(encryption::get_opt());
 
@@ -409,9 +457,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
         self.fs.write_header(generation, self.header).await?;
 
         self.header_changed = false;
-        unsafe {
-            runtime::update_cowshot(self.id, new_cowshot);
-            crate::header::set_committed_header(self.id, self.header).await;
+        if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) && num_cow_levels == 4 {
+            cowshot.as_mut().map(|e| *e = new_cowshot);
         };
         Ok(true)
     }
@@ -441,6 +488,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe {
                 self.fs
                     .disk
+                    .lock()
+                    .await
                     .read_at(self.fs.reserved_blocks() + ptr.addr().index(), &mut data)
                     .await?;
             };
@@ -549,7 +598,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         &mut self,
         ctx: &mut dyn AllocCtx,
         mut block: BlockData<T>,
-        tree_level_and_index: Option<(u8, usize)>,
+        tree_level_and_indices_and_position: Option<(u8, usize, TreeDataPosition)>,
     ) -> Result<BlockPtr<T>> {
         // Swap block to new address
         let meta = block.addr().meta();
@@ -558,21 +607,53 @@ impl<'a, D: Disk> Transaction<'a, D> {
         // prevent re-use before a new header is written
         if !old_addr.is_null() {
             unsafe {
-                self.deallocate(ctx, old_addr).await;
+                self.deallocate_inner(ctx, old_addr, false).await;
             }
         }
-        if let Some((level, index)) = tree_level_and_index {
+
+        if let Some((level, index, position)) = tree_level_and_indices_and_position {
+            if let Some(mut cache_element) = self.write_cache.remove(&old_addr) {
+                if let WriteCacheElementType::CoW {
+                    position: existing_position,
+                    tree_level: existing_level,
+                    indices,
+                    data,
+                } = &mut cache_element
+                {
+                    assert!(
+                        position == *existing_position,
+                        "{:?}, {:?}",
+                        position,
+                        *existing_position
+                    );
+                    assert!(level == *existing_level);
+                    indices.insert(index);
+                    *data = block.data().to_vec();
+                    self.write_cache.insert(block.addr(), cache_element);
+
+                    return Ok(block.create_ptr());
+                } else {
+                    unreachable!();
+                };
+            }
+
             self.write_cache.insert(
                 block.addr(),
                 WriteCacheElementType::CoW {
-                    old_addr,
+                    position,
                     tree_level: level,
-                    index,
+                    indices: {
+                        let mut h = HashSet::new();
+                        h.insert(index);
+                        h
+                    },
                     data: block.data().to_vec(),
                 },
             );
+
             return Ok(block.create_ptr());
         }
+        self.write_cache.remove(&old_addr);
         // Write new block
         unsafe { self.write_block(block) }
     }
@@ -590,7 +671,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
     ///
     /// # Safety
     /// Unsafe to encourage CoW semantics
-    pub(crate) unsafe fn write_block<T: BlockTrait + Deref<Target = [u8]>>(
+    pub unsafe fn write_block<T: BlockTrait + Deref<Target = [u8]>>(
         &mut self,
         block: BlockData<T>,
     ) -> Result<BlockPtr<T>> {
@@ -661,7 +742,23 @@ impl<'a, D: Disk> Transaction<'a, D> {
         &mut self,
         block_ptr: BlockPtr<T>,
     ) -> Result<TreePtr<T>> {
-        let old = TREE_INSERTIONS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        let old = if !self.skip_incremented {
+            let old = TREE_INSERTIONS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            self.skip_incremented = true;
+            old
+        } else {
+            TREE_INSERTIONS
+                .load(core::sync::atomic::Ordering::Acquire)
+                .checked_sub(1)
+                .expect("cannot underflow")
+        };
+
+        let old = if SINGLE_THREADED.load(core::sync::atomic::Ordering::Acquire) {
+            0
+        } else {
+            old
+        };
+
         // Remember that if there is a free block at any level it will always sync when it
         // allocates at the lowest level, so we can save a write by not writing each level as it
         // is allocated.
@@ -690,6 +787,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
                             }
 
                             if c < old {
+                                // the other threads will have already
+                                // used these empty slots
                                 c += 1;
                                 continue;
                             }
@@ -710,18 +809,38 @@ impl<'a, D: Disk> Transaction<'a, D> {
                             l0.data_mut().ptrs[i0] = block_ptr.cast();
                             l1.data_mut()
                                 .set_branch_full(i1, l0.data().tree_list_is_full());
-                            l1.data_mut().ptrs[i1] =
-                                self.sync_block_inner(&mut FsCtx, l0, Some((0, i0))).await?;
+                            l1.data_mut().ptrs[i1] = self
+                                .sync_block_inner(
+                                    &mut FsCtx,
+                                    l0,
+                                    Some((0, i0, TreeDataPosition::L0(i3, i2, i1))),
+                                )
+                                .await?;
                             l2.data_mut()
                                 .set_branch_full(i2, l1.data().tree_list_is_full());
-                            l2.data_mut().ptrs[i2] =
-                                self.sync_block_inner(&mut FsCtx, l1, Some((1, i1))).await?;
+                            l2.data_mut().ptrs[i2] = self
+                                .sync_block_inner(
+                                    &mut FsCtx,
+                                    l1,
+                                    Some((1, i1, TreeDataPosition::L1(i3, i2))),
+                                )
+                                .await?;
                             l3.data_mut()
                                 .set_branch_full(i3, l2.data().tree_list_is_full());
-                            l3.data_mut().ptrs[i3] =
-                                self.sync_block_inner(&mut FsCtx, l2, Some((2, i2))).await?;
-                            self.header.tree =
-                                self.sync_block_inner(&mut FsCtx, l3, Some((3, i3))).await?;
+                            l3.data_mut().ptrs[i3] = self
+                                .sync_block_inner(
+                                    &mut FsCtx,
+                                    l2,
+                                    Some((2, i2, TreeDataPosition::L2(i3))),
+                                )
+                                .await?;
+                            self.header.tree = self
+                                .sync_block_inner(
+                                    &mut FsCtx,
+                                    l3,
+                                    Some((3, i3, TreeDataPosition::L3)),
+                                )
+                                .await?;
                             self.header_changed = true;
 
                             return Ok(tree_ptr);
@@ -736,7 +855,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
     /// Clear the previously claimed slot in the tree for the given `ptr`. Note that this
     /// should only be called after the corresponding node block has already been deallocated.
-    async fn remove_tree<T: BlockTrait + DerefMut<Target = [u8]>>(
+    pub async fn remove_tree<T: BlockTrait + DerefMut<Target = [u8]>>(
         &mut self,
         ptr: TreePtr<T>,
     ) -> Result<()> {
@@ -759,11 +878,20 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         l0.data_mut().set_branch_full(i0, false);
         l0.data_mut().ptrs[i0] = BlockPtr::default();
+
         let l0_ptr = if l0.data().tree_list_is_empty() {
             unsafe { self.deallocate(&mut fsctx, l0.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block_inner(&mut FsCtx, l0, Some((0, i0))).await?
+            let r = self
+                .sync_block_inner(
+                    &mut FsCtx,
+                    l0,
+                    Some((0, i0, TreeDataPosition::L0(i3, i2, i1))),
+                )
+                .await?;
+
+            r
         };
 
         l1.data_mut().set_branch_full(i1, false);
@@ -772,7 +900,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe { self.deallocate(&mut fsctx, l1.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block_inner(&mut fsctx, l1, Some((1, i1))).await?
+            self.sync_block_inner(&mut fsctx, l1, Some((1, i1, TreeDataPosition::L1(i3, i2))))
+                .await?
         };
 
         l2.data_mut().set_branch_full(i2, false);
@@ -781,7 +910,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe { self.deallocate(&mut fsctx, l2.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block_inner(&mut FsCtx, l2, Some((2, i2))).await?
+            self.sync_block_inner(&mut FsCtx, l2, Some((2, i2, TreeDataPosition::L2(i3))))
+                .await?
         };
 
         l3.data_mut().set_branch_full(i3, false);
@@ -790,11 +920,13 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe { self.deallocate(&mut fsctx, l3.addr()).await };
             BlockPtr::default()
         } else {
-            self.sync_block_inner(&mut fsctx, l3, Some((3, i3))).await?
+            self.sync_block_inner(&mut fsctx, l3, Some((3, i3, TreeDataPosition::L3)))
+                .await?
         };
 
         self.header.tree = l3_ptr;
         self.header_changed = true;
+
         Ok(())
     }
 
@@ -830,10 +962,22 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
             // Write updates to newly allocated blocks
             l0.data_mut().ptrs[i0] = self.sync_block(&mut FsCtx, raw).await?;
-            l1.data_mut().ptrs[i1] = self.sync_block_inner(&mut FsCtx, l0, Some((0, i0))).await?;
-            l2.data_mut().ptrs[i2] = self.sync_block_inner(&mut FsCtx, l1, Some((1, i1))).await?;
-            l3.data_mut().ptrs[i3] = self.sync_block_inner(&mut FsCtx, l2, Some((2, i2))).await?;
-            self.header.tree = self.sync_block_inner(&mut FsCtx, l3, Some((3, i3))).await?;
+            l1.data_mut().ptrs[i1] = self
+                .sync_block_inner(
+                    &mut FsCtx,
+                    l0,
+                    Some((0, i0, TreeDataPosition::L0(i3, i2, i1))),
+                )
+                .await?;
+            l2.data_mut().ptrs[i2] = self
+                .sync_block_inner(&mut FsCtx, l1, Some((1, i1, TreeDataPosition::L1(i3, i2))))
+                .await?;
+            l3.data_mut().ptrs[i3] = self
+                .sync_block_inner(&mut FsCtx, l2, Some((2, i2, TreeDataPosition::L2(i3))))
+                .await?;
+            self.header.tree = self
+                .sync_block_inner(&mut FsCtx, l3, Some((3, i3, TreeDataPosition::L3)))
+                .await?;
             self.header_changed = true;
         }
 
@@ -2252,11 +2396,4 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         Ok(buf.len())
     }
-}
-
-struct DeferredTransaction {
-    allocator: Allocator,
-    header: Header,
-    dealloc: Vec<BlockAddr>,
-    write_cache: BTreeMap<BlockAddr, WriteCacheElementType>,
 }

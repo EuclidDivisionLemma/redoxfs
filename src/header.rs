@@ -1,39 +1,15 @@
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize};
 use core::{fmt, mem, slice};
 use endian_num::Le;
 
 use aes::Aes128;
-use runtime::{THREAD_ID, check_access};
+use runtime::THREAD_ID;
 use xts_mode::{Xts128, get_tweak_default};
 
 use crate::{AllocList, BLOCK_SIZE, BlockPtr, KeySlot, ReleaseList, SIGNATURE, Tree, VERSION};
 
 pub const HEADER_RING: u64 = 256;
-
-static mut COMMITTED_HEADER: Option<Header> = None;
-
-pub async fn with_committed_header<T>(txid: u64, mut f: impl AsyncFnMut(&Header) -> T) -> T {
-    check_access(txid);
-
-    #[allow(static_mut_refs)]
-    f(unsafe {
-        COMMITTED_HEADER
-            .as_ref()
-            .expect("Expected this to be initialised")
-    })
-    .await
-}
-
-/// __SAFETY__: This must not be called from within the closure passed to
-/// [`with_committed_allocator_state`] (see above).
-pub async unsafe fn set_committed_header(txid: u64, header: Header) {
-    if txid != 0 || THREAD_ID.get() != usize::MAX {
-        check_access(txid);
-    }
-    unsafe {
-        COMMITTED_HEADER = Some(header);
-    }
-}
 
 /// The header of the filesystem
 #[derive(Clone, Copy)]

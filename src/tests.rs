@@ -1,21 +1,29 @@
+use runtime::{SINGLE_THREADED, THREADS_READY};
+use smol::future::yield_now;
+
 use crate::{
     ALLOC_GC_THRESHOLD, BLOCK_SIZE, BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList,
     DiskSparse, FileSystem, Node, TreePtr,
     htree::{HTREE_IDX_ENTRIES, HTreeHash, HTreeNode, HTreePtr},
     transaction::{FsCtx, level_data, level_data_mut},
 };
-use core::panic;
+use core::{
+    panic,
+    sync::atomic::{AtomicBool, AtomicU64},
+};
 use std::sync::atomic::Ordering::Relaxed;
 use std::{fs, time};
 use std::{path::Path, sync::atomic::AtomicUsize};
 
 static IMAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
+static TRANSACTING: AtomicBool = AtomicBool::new(false);
 
 async fn with_redoxfs<T, F>(callback: F) -> T
 where
     T: Send + Sync + 'static,
     F: AsyncFnOnce(FileSystem<DiskSparse>) -> T + Send + Sync + 'static,
 {
+    SINGLE_THREADED.store(true, core::sync::atomic::Ordering::Release);
     let disk_path = format!("image{}.bin", IMAGE_SEQ.fetch_add(1, Relaxed));
 
     let res = {
@@ -38,13 +46,13 @@ where
 #[pollster::test]
 async fn many_create_remove_should_not_increase_size() {
     with_redoxfs(async |mut fs| {
-        let initially_free = fs.allocator().free();
+        let initially_free = fs.allocator().await.free();
         let tree_ptr = TreePtr::<Node>::root();
         let name = "test";
 
         // Iterate over 255 times to prove deleted files don't retain space within the node tree
         // Iterate to an ALLOC_GC_THRESHOLD boundary to ensure the allocator GC reclaims space
-        let start = fs.header.generation.to_ne();
+        let start = fs.header.read().await.generation.to_ne();
         let end = start + ALLOC_GC_THRESHOLD;
         let end = end - (end % ALLOC_GC_THRESHOLD) + 1 + ALLOC_GC_THRESHOLD;
         for i in start..end {
@@ -66,7 +74,7 @@ async fn many_create_remove_should_not_increase_size() {
         }
 
         // Any value greater than 0 indicates a storage leak
-        let diff = initially_free - fs.allocator().free();
+        let diff = initially_free - fs.allocator().await.free();
         assert_eq!(diff, 0);
     })
     .await;
@@ -76,7 +84,7 @@ async fn many_create_remove_should_not_increase_size() {
 async fn many_create_then_many_remove_should_not_increase_size() {
     with_redoxfs(async |mut fs| {
         let tree_ptr = TreePtr::<Node>::root();
-        let initially_free = fs.allocator().free();
+        let initially_free = fs.allocator().await.free();
         let initial_size = fs
             .tx(async |tx| tx.read_tree(tree_ptr).await)
             .await
@@ -124,7 +132,7 @@ async fn many_create_then_many_remove_should_not_increase_size() {
 
         // Any value greater than 0 indicates a storage leak
         let _ = fs.tx(async |tx| tx.sync(true).await).await;
-        let diff = initially_free - fs.allocator().free();
+        let diff = initially_free - fs.allocator().await.free();
         assert_eq!(diff, 0);
     })
     .await;

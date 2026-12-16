@@ -7,7 +7,17 @@ use crate::{BlockLevel, BlockPtr, BlockRaw, BlockTrait};
 const TREE_LIST_SHIFT: u32 = 8;
 pub const TREE_LIST_ENTRIES: usize = (1 << TREE_LIST_SHIFT) - 2;
 
-// todo: periodically reset this counter
+/// The number of ongoing transactions that have attempted to insert into the tree. Every time
+/// a transaction tries to insert into the tree, this number is incremented. The same transaction
+/// decrements this counter after it commits.
+///
+/// This counter is used to prevent multiple transactions running on different threads from using the
+/// same empty slot while inserting into the tree.
+///
+/// Eg. There are 4 free slots: F1, F2, F3 and F4. T1 and T2 are two transactions, with the former starting
+/// first and both trying to insert into the tree and running on two threads simultaneously on different
+/// cores. T1 chooses F1 for insertion and increments the counter to 1. So T2 skips one free slot and
+/// chooses F2. T1 and T2 later commit in order and neither of the insertions are lost.
 pub static TREE_INSERTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// A tree with 4 levels

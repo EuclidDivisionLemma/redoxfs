@@ -1,9 +1,8 @@
-
 use crate::{BLOCK_SIZE, Disk, FileSystem, Node, Transaction, TreePtr};
 
-fn tx_progress<D: Disk, F: FnMut(u64)>(tx: &mut Transaction<D>, progress: &mut F) {
+async fn tx_progress<D: Disk, F: FnMut(u64)>(tx: &mut Transaction<'_, D>, progress: &mut F) {
     let size = tx.header.size();
-    let free = tx.allocator.free() * BLOCK_SIZE;
+    let free = tx.allocator.lock().await.free() * BLOCK_SIZE;
     progress(size - free);
 }
 
@@ -60,7 +59,7 @@ async fn clone_at<D: Disk, E: Disk, F: FnMut(u64)>(
             node_ptr
         };
 
-        tx_progress(tx, progress);
+        tx_progress(tx, progress).await;
 
         if node_old.data().is_dir() {
             Box::pin(clone_at(tx_old, node_ptr_old, tx, node_ptr, buf, progress)).await?;
@@ -77,7 +76,7 @@ pub async fn clone<D: Disk, E: Disk, F: FnMut(u64)>(
 ) -> syscall::Result<()> {
     fs_old
         .tx(async |tx_old| {
-            let mut tx = Transaction::new(fs);
+            let mut tx = Transaction::new(fs).await;
 
             // Clone at root node
             let mut buf = vec![0; 4 * 1024 * 1024];
