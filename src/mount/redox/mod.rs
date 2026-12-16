@@ -13,7 +13,7 @@ use runtime::{
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use syscall::{EAGAIN, ENOSPC, Error, Result};
+use syscall::{EAGAIN, ENOSPC, EOPNOTSUPP, Error, Result};
 
 use crate::{Allocator, Disk, FileSystem, Header, IS_UMT, allocator::get_useable_size};
 
@@ -47,11 +47,11 @@ fn thread_main<D: Disk + Send + 'static>(mut scheme: FileScheme<D>, thread_id: u
             let response = match request.kind() {
                 RequestKind::Call(call) => call.handle_async(&mut scheme, &mut scheme_state).await,
                 RequestKind::SendFd(send_fd_request) => {
-                    let result = scheme.on_sendfd(&send_fd_request);
+                    let result = scheme.on_sendfd(&send_fd_request).await;
                     Response::new(result, send_fd_request)
                 }
                 RequestKind::OnClose { id } => {
-                    scheme.on_close(id);
+                    scheme.on_close(id).await;
                     scheme_state.on_close(id);
                     yield_now().await;
                     continue;
@@ -240,7 +240,7 @@ where
     let mut runtime = Runtime::<FileScheme<D>>::new(hw_info);
 
     let mountpoint = mountpoint.as_ref();
-    let socket = Socket::nonblock()?;
+    let socket = Arc::new(Socket::nonblock()?);
 
     let scheme_name = format!("{}", mountpoint.display());
     let mounted_path = format!("/scheme/{}", mountpoint.display());
@@ -250,7 +250,7 @@ where
 
     let mut shards = filesystem.shards(num_shards).map(|e| Sharded::new(e));
 
-    let mut scheme = FileScheme::new(scheme_name, mounted_path.clone(), master_fs)?;
+    let mut scheme = FileScheme::new(scheme_name, mounted_path.clone(), master_fs, socket.clone())?;
     let shards = shards.map(|e| scheme.new_additional(e)).collect::<Vec<_>>();
     runtime.set_shards(shards);
 
