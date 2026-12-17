@@ -9,7 +9,7 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{AtomicBool, AtomicUsize};
+use core::sync::atomic::AtomicUsize;
 
 // The alloc log grows by 1 block about every 21 generations
 pub const ALLOC_GC_THRESHOLD: u64 = 1024;

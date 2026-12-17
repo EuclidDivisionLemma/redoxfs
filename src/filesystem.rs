@@ -2,7 +2,6 @@ use std::collections::HashSet;
 
 use aes::Aes128;
 use alloc::{collections::VecDeque, sync::Arc, vec};
-use dashmap::DashMap;
 use runtime::Shard;
 use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::Xts128;
@@ -29,7 +28,7 @@ pub struct FileSystem<D: Disk> {
     pub(crate) allocator: Arc<async_lock::Mutex<Allocator>>,
     pub(crate) compress_cache: Vec<u8>,
     // todo: use a lock-free concurrent map
-    pub node_usages: Arc<DashMap<u32, u64>>,
+    pub node_usages: Arc<scc::HashMap<u32, u64>>,
     disk_size: u64,
 }
 
@@ -102,7 +101,7 @@ impl<D: Disk> FileSystem<D> {
                 header: Arc::new(async_lock::RwLock::new(header)),
                 allocator: Arc::new(async_lock::Mutex::new(Allocator::default())),
                 compress_cache: compress_cache(),
-                node_usages: Arc::new(DashMap::new()),
+                node_usages: Arc::new(scc::HashMap::new()),
                 disk_size: size,
             };
 
@@ -203,7 +202,7 @@ impl<D: Disk> FileSystem<D> {
             header: Arc::new(async_lock::RwLock::new(header)),
             allocator: Arc::new(async_lock::Mutex::new(Allocator::default())),
             compress_cache: compress_cache(),
-            node_usages: Arc::new(DashMap::new()),
+            node_usages: Arc::new(scc::HashMap::new()),
             disk_size: size,
         };
 
@@ -340,179 +339,6 @@ impl<D: Disk> FileSystem<D> {
     pub fn reserved_blocks(&self) -> u64 {
         self.block
     }
-
-    // pub async unsafe fn read_at(&mut self, block_addr: u64, buf: &mut [u8]) -> Result<()> {
-    //     assert!(buf.len() != 0);
-    //     if !THREADS_READY.load(core::sync::atomic::Ordering::SeqCst) {
-    //         let num_written = unsafe { self.disk.read_at(block_addr, buf).await? };
-    //         if num_written != buf.len() {
-    //             return Err(Error::new(EIO));
-    //         } else {
-    //             return Ok(());
-    //         }
-    //     }
-    //     if block_addr < self.reserved_blocks() + HEADER_RING + 4 {
-    //         assert!(
-    //             block_addr.add(buf.len().div_ceil(BLOCK_SIZE as usize) as u64)
-    //                 < self.reserved_blocks() + HEADER_RING + 4
-    //         );
-    //     }
-    //     assert!(block_addr >= self.reserved_blocks() + HEADER_RING + 4);
-    //     let boundary = (block_addr + 1).next_multiple_of(4);
-    //     if block_addr + (buf.len() as u64).div_ceil(BLOCK_SIZE) <= boundary {
-    //         let owned_array = OwnedArray::from_mut_slice(buf);
-    //         let target_thread_id = target_thread_id(block_addr);
-    //         if target_thread_id == THREAD_ID.get() {
-    //             let result = unsafe { self.disk.read_at(block_addr, buf).await? };
-    //             if result != buf.len() {
-    //                 return Err(Error::new(EIO));
-    //             }
-    //             return Ok(());
-    //         }
-    //         let counter = Arc::new(AtomicIsize::new(0));
-    //         self.request_queues[target_thread_id]
-    //             .push(ShardRequest {
-    //                 requestor: THREAD_ID.get(),
-    //                 counter: counter.clone(),
-    //                 request: ShardRequestKind::Read(block_addr, owned_array),
-    //             })
-    //             .map_err(|_| ())
-    //             .unwrap();
-    //         while counter.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-    //             yield_now().await;
-    //         }
-    //         let value = counter.load(core::sync::atomic::Ordering::Relaxed);
-    //         if value < 0 {
-    //             return Err(Error::new(EIO));
-    //         }
-    //         return Ok(());
-    //     }
-    //     let start_block = block_addr;
-    //     let end_block = block_addr.add((buf.len() as u64).div_ceil(BLOCK_SIZE));
-    //     let mut curr = start_block;
-    //     let counter = Arc::new(AtomicIsize::new(0));
-    //     let mut num_splits = 0;
-    //     let mut owned_array = OwnedArray::new(buf.len());
-    //     while curr < end_block {
-    //         let num_bytes = core::cmp::min(
-    //             ((curr + 1).next_multiple_of(4) - curr) * BLOCK_SIZE,
-    //             (start_block * BLOCK_SIZE).add(buf.len() as u64) - (curr * BLOCK_SIZE),
-    //         );
-    //         let target_thread_id = target_thread_id(curr);
-
-    //         self.request_queues[target_thread_id]
-    //             .push(ShardRequest {
-    //                 requestor: THREAD_ID.get(),
-    //                 counter: counter.clone(),
-    //                 request: ShardRequestKind::Read(curr, unsafe {
-    //                     owned_array.get_part_mut(
-    //                         ((curr - start_block) * BLOCK_SIZE) as usize,
-    //                         num_bytes as usize,
-    //                     )
-    //                 }),
-    //             })
-    //             .map_err(|_| ())
-    //             .unwrap();
-    //         num_splits += 1;
-    //         curr += num_bytes.div_ceil(BLOCK_SIZE);
-    //         yield_now().await;
-    //     }
-
-    //     while {
-    //         let val = counter.load(core::sync::atomic::Ordering::Relaxed);
-    //         val != num_splits as isize && val >= 0
-    //     } {
-    //         yield_now().await;
-    //     }
-    //     let val = counter.load(core::sync::atomic::Ordering::Relaxed);
-    //     if val < 0 {
-    //         core::mem::forget(owned_array);
-    //         return Err(Error::new(EIO));
-    //     }
-    //     core::mem::forget(owned_array);
-    //     Ok(())
-    // }
-
-    // pub async unsafe fn write_at(&mut self, block_addr: u64, buf: &[u8]) -> Result<()> {
-    //     if !THREADS_READY.load(core::sync::atomic::Ordering::SeqCst) {
-    //         let num_bytes = unsafe { self.disk.write_at(block_addr, buf).await? };
-    //         if num_bytes != buf.len() {
-    //             return Err(Error::new(EIO));
-    //         }
-    //         return Ok(());
-    //     }
-    //     assert!(block_addr >= self.reserved_blocks() + HEADER_RING + 4);
-
-    //     let owned_array = OwnedArray::<false>::from_slice(buf);
-    //     let num_bytes = buf.len();
-    //     let boundary = (block_addr + 1).next_multiple_of(4);
-    //     if block_addr + (num_bytes as u64).div_ceil(BLOCK_SIZE) <= boundary {
-    //         let target_thread_id = target_thread_id(block_addr);
-    //         let counter = Arc::new(AtomicIsize::new(0));
-    //         self.request_queues[target_thread_id]
-    //             .push(ShardRequest {
-    //                 requestor: THREAD_ID.get(),
-    //                 counter: counter.clone(),
-    //                 request: ShardRequestKind::Write(block_addr, owned_array),
-    //             })
-    //             .map_err(|_| ())
-    //             .unwrap();
-    //         while counter.load(core::sync::atomic::Ordering::Relaxed) == 0 {
-    //             yield_now().await;
-    //         }
-    //         let value = counter.load(core::sync::atomic::Ordering::Relaxed);
-    //         if value < 0 {
-    //             return Err(Error::new(EIO));
-    //         }
-    //         return Ok(());
-    //     }
-    //     let start_block = block_addr;
-    //     let end_block = block_addr.add((num_bytes as u64).div_ceil(BLOCK_SIZE));
-    //     let mut curr = start_block;
-
-    //     let counter = Arc::new(AtomicIsize::new(0));
-    //     let mut num_splits = 0;
-    //     let owned_array = OwnedArray::<false>::new(num_bytes);
-    //     while curr < end_block {
-    //         let num_bytes = core::cmp::min(
-    //             ((curr + 1).next_multiple_of(4) - curr) * BLOCK_SIZE,
-    //             (start_block * BLOCK_SIZE).add(num_bytes as u64) - (curr * BLOCK_SIZE),
-    //         );
-    //         let target_thread_id = target_thread_id(curr);
-    //         self.request_queues[target_thread_id]
-    //             .push(ShardRequest {
-    //                 requestor: THREAD_ID.get(),
-    //                 counter: counter.clone(),
-    //                 request: ShardRequestKind::Write(
-    //                     curr,
-    //                     owned_array.get_part(
-    //                         ((curr - start_block) * BLOCK_SIZE) as usize,
-    //                         num_bytes as usize,
-    //                     ),
-    //                 ),
-    //             })
-    //             .map_err(|_| ())
-    //             .unwrap();
-    //         num_splits += 1;
-    //         curr += num_bytes.div_ceil(BLOCK_SIZE);
-    //         yield_now().await;
-    //     }
-
-    //     while {
-    //         let val = counter.load(core::sync::atomic::Ordering::Relaxed);
-    //         val != num_splits as isize && val >= 0
-    //     } {
-    //         yield_now().await;
-    //     }
-    //     let val = counter.load(core::sync::atomic::Ordering::Relaxed);
-    //     if val < 0 {
-    //         core::mem::forget(owned_array);
-    //         return Err(Error::new(EIO));
-    //     }
-    //     assert!(val == num_splits as isize);
-    //     core::mem::forget(owned_array);
-    //     Ok(())
-    // }
 
     pub async fn write_header(&mut self, generation: u64, header: Header) -> Result<()> {
         let gen_block = generation % HEADER_RING;

@@ -239,7 +239,7 @@ impl<D: Disk> Filesystem for Fuse<'_, D> {
 
     fn open(&mut self, _req: &Request<'_>, node_id: u64, _flags: i32, reply: ReplyOpen) {
         let node_ptr = TreePtr::<Node>::new(node_id as u32);
-        match pollster::block_on(self.fs.tx(async |tx| tx.on_open_node(node_ptr))) {
+        match pollster::block_on(self.fs.tx(async |tx| tx.on_open_node(node_ptr).await)) {
             Ok(()) => reply.opened(0, 0),
             Err(err) => reply.error(err.errno),
         }
@@ -431,7 +431,7 @@ impl<D: Disk> Filesystem for Fuse<'_, D> {
                 ctime.as_secs(),
                 ctime.subsec_nanos(),
             ))?;
-            tx.on_open_node(node.ptr())?;
+            tx.on_open_node(node.ptr()).await?;
             Ok(node)
         })) {
             Ok(node) => {

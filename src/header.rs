@@ -1,10 +1,8 @@
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, AtomicUsize};
 use core::{fmt, mem, slice};
 use endian_num::Le;
 
 use aes::Aes128;
-use runtime::THREAD_ID;
 use xts_mode::{Xts128, get_tweak_default};
 
 use crate::{AllocList, BLOCK_SIZE, BlockPtr, KeySlot, ReleaseList, SIGNATURE, Tree, VERSION};

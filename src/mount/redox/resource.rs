@@ -2,8 +2,6 @@ use core::cell::Cell;
 use std::slice;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alloc::collections::BTreeMap;
-use dashmap::DashMap;
 use libredox::call::MmapArgs;
 use range_tree::RangeTree;
 
@@ -18,7 +16,7 @@ use syscall::{EBADFD, ENOENT, PAGE_SIZE};
 
 use crate::{BLOCK_SIZE, Disk, Node, Transaction, TreePtr};
 
-pub type Fmaps = DashMap<u32, FileMmapInfo>;
+pub type Fmaps = scc::HashMap<u32, FileMmapInfo>;
 
 pub trait Resource<D: Disk> {
     fn parent_ptr_opt(&self) -> Option<TreePtr<Node>>;
@@ -506,7 +504,7 @@ impl<D: Disk> Resource<D> for FileResource {
         if self.flags.get() & O_ACCMODE != O_RDWR && self.flags.get() & O_ACCMODE != O_RDONLY {
             return Err(Error::new(EBADF));
         }
-        if let Some(fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
+        if let Some(fmap_info) = fmaps.get_async(&self.node_ptr.id()).await {
             if !fmap_info.base.is_null() {
                 let requested_end = offset + buf.len() as u64;
                 let mut next_offset = offset;
@@ -561,7 +559,7 @@ impl<D: Disk> Resource<D> for FileResource {
         } else {
             offset
         };
-        if let Some(mut fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
+        if let Some(mut fmap_info) = fmaps.get_async(&self.node_ptr.id()).await {
             fmap_info.version += 1;
         }
         let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -606,12 +604,13 @@ impl<D: Disk> Resource<D> for FileResource {
         // TODO: Pass entry directory to Resource trait functions, since the node_ptr can be
         // obtained by the caller.
         let mut fmap_info = fmaps
-            .get_mut(&self.node_ptr.id())
+            .get_async(&self.node_ptr.id())
+            .await
             .ok_or(Error::new(EBADFD))?;
 
         if !fmap_info.in_use() {
             // Notify filesystem of open
-            tx.on_open_node(self.node_ptr)?;
+            tx.on_open_node(self.node_ptr).await?;
         }
 
         let new_size = (offset as usize + aligned_size).next_multiple_of(PAGE_SIZE);
@@ -688,7 +687,8 @@ impl<D: Disk> Resource<D> for FileResource {
         tx: &mut Transaction<'_, D>,
     ) -> Result<()> {
         let mut fmap_info = fmaps
-            .get_mut(&self.node_ptr.id())
+            .get_async(&self.node_ptr.id())
+            .await
             .ok_or(Error::new(EBADFD))?;
 
         //dbg!(&self.fmaps);
@@ -725,10 +725,7 @@ impl<D: Disk> Resource<D> for FileResource {
 
             // if this fmap version is outdated it's no use
             if fmap_info.stale() {
-                let fmap = fmaps
-                    .remove(&self.node_ptr.id())
-                    .expect("fmap_info must exist")
-                    .1;
+                let fmap = fmap_info.remove();
 
                 if let Err(e) = unsafe { libredox::call::munmap(fmap.base as *mut _, fmap.size) } {
                     log::error!("Munmap error {e}");
@@ -752,7 +749,7 @@ impl<D: Disk> Resource<D> for FileResource {
     }
 
     async fn sync(&self, fmaps: &Fmaps, tx: &mut Transaction<'_, D>) -> Result<()> {
-        if let Some(mut fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
+        if let Some(mut fmap_info) = fmaps.get_async(&self.node_ptr.id()).await {
             let fmap_info_base = fmap_info.base;
             for (range, fmap) in fmap_info.ranges.iter_mut() {
                 unsafe {

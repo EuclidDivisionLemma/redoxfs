@@ -1,5 +1,4 @@
-use runtime::{SINGLE_THREADED, THREADS_READY};
-use smol::future::yield_now;
+use runtime::SINGLE_THREADED;
 
 use crate::{
     ALLOC_GC_THRESHOLD, BLOCK_SIZE, BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList,
@@ -7,16 +6,12 @@ use crate::{
     htree::{HTREE_IDX_ENTRIES, HTreeHash, HTreeNode, HTreePtr},
     transaction::{FsCtx, level_data, level_data_mut},
 };
-use core::{
-    panic,
-    sync::atomic::{AtomicBool, AtomicU64},
-};
+use core::panic;
 use std::sync::atomic::Ordering::Relaxed;
 use std::{fs, time};
 use std::{path::Path, sync::atomic::AtomicUsize};
 
 static IMAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
-static TRANSACTING: AtomicBool = AtomicBool::new(false);
 
 async fn with_redoxfs<T, F>(callback: F) -> T
 where

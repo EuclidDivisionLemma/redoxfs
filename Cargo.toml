@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = [".", "runtime", "fuzz"]
+members = [".", "runtime"]
 
 [package]
 name = "redoxfs"
@@ -73,10 +73,9 @@ runtime = { path = "./runtime" }
 async-trait = "0.1.92"
 concurrent-queue = "2.5.0"
 smol = "2.0.2"
-priority-queue = "2.7.0"
-dashmap = "6.2.1"
 async-lock = "3.5.0"
 plain = "0.2.3"
+scc = "3.9.6"
 
 [features]
 default = ["std", "log", "fuse"]

@@ -6,24 +6,19 @@ use alloc::{
 use core::{
     cmp::min,
     mem,
-    ops::{Deref, DerefMut, Mul},
-    sync::atomic::{AtomicBool, AtomicU64},
+    ops::{Deref, DerefMut},
 };
-use runtime::{
-    CowShot, ONGOING_TRANSACTIONS, RequestStatus, SINGLE_THREADED, THREAD_ID, THREADS_READY,
-    TreeDataPosition,
-};
-use smol::future::yield_now;
-use std::collections::{HashMap, HashSet};
+use runtime::{CowShot, ONGOING_TRANSACTIONS, SINGLE_THREADED, THREADS_READY, TreeDataPosition};
+use std::collections::HashSet;
 use syscall::error::{
     EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ERANGE, Error, Result,
 };
 
 use crate::{
-    ALLOC_GC_THRESHOLD, ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, BLOCK_SIZE,
-    BlockAddr, BlockData, BlockLevel, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH,
-    DirEntry, DirList, Disk, FileSystem, Header, Node, NodeFlags, NodeLevel, NodeLevelData,
-    RecordRaw, ReleaseList, TreeData, TreeList, TreePtr, allocator,
+    ALLOC_GC_THRESHOLD, ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, BlockAddr, BlockData,
+    BlockLevel, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH, DirEntry, DirList, Disk,
+    FileSystem, Header, Node, NodeFlags, NodeLevel, NodeLevelData, RecordRaw, ReleaseList,
+    TreeData, TreeList, TreePtr,
     filesystem::{WriteCacheElementType, encryption},
     htree::{self, HTreeHash, HTreeNode, HTreePtr},
     tree::TREE_INSERTIONS,
@@ -1496,8 +1491,13 @@ impl<'a, D: Disk> Transaction<'a, D> {
     }
 
     /// Notify of node open, for tracking node usage
-    pub fn on_open_node(&mut self, node_ptr: TreePtr<Node>) -> Result<()> {
-        let mut entry = self.fs.node_usages.entry(node_ptr.id()).or_insert(0);
+    pub async fn on_open_node(&mut self, node_ptr: TreePtr<Node>) -> Result<()> {
+        let mut entry = self
+            .fs
+            .node_usages
+            .entry_async(node_ptr.id())
+            .await
+            .or_insert(0);
         *entry = entry.checked_add(1).ok_or_else(|| {
             #[cfg(feature = "log")]
             log::error!("node {} usage overflow", node_ptr.id());
@@ -1512,7 +1512,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// Returns `Ok(true)` if the node was deleted
     pub async fn on_close_node(&mut self, node_ptr: TreePtr<Node>) -> Result<()> {
         // Subtract from usages and return if not zero
-        match self.fs.node_usages.get_mut(&node_ptr.id()) {
+        match self.fs.node_usages.get_async(&node_ptr.id()).await {
             Some(mut entry) => {
                 *entry = entry.checked_sub(1).ok_or_else(|| {
                     #[cfg(feature = "log")]
@@ -1535,7 +1535,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         }
 
         // Remove node usages entry
-        self.fs.node_usages.remove(&node_ptr.id());
+        self.fs.node_usages.remove_async(&node_ptr.id()).await;
 
         // Check for node in release list and delete it
         self.release_unused_nodes().await
@@ -1569,7 +1569,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     let usages = self
                         .fs
                         .node_usages
-                        .get(&entry.id())
+                        .get_async(&entry.id())
+                        .await
                         .map(|e| *e)
                         .unwrap_or(0);
                     if usages == 0 {
@@ -1614,7 +1615,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
         let usages = self
             .fs
             .node_usages
-            .get(&node_ptr.id())
+            .get_async(&node_ptr.id())
+            .await
             .map(|e| *e)
             .unwrap_or(0);
         if usages > 0 {
