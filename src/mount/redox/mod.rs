@@ -43,6 +43,7 @@ fn thread_main<D: Disk + Send + 'static>(mut scheme: FileScheme<D>, thread_id: u
                     continue;
                 }
             };
+            log::trace!("Thread {} found: {:?}", THREAD_ID.get(), request);
             let response = match request.kind() {
                 RequestKind::Call(call) => call.handle_async(&mut scheme, &mut scheme_state).await,
                 RequestKind::SendFd(send_fd_request) => {

@@ -1183,18 +1183,18 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
             .await
             .flatten()
         {
-            Ok(v) => Ok(v),
-            Err(Error { errno: EXDEV }) => {
-                let Some(v) = self.handles.get_async(&id).await else {
-                    unreachable!()
-                };
-                let Handle::ResourceExternal((path, _)) = &*v else {
-                    unreachable!()
-                };
-                return Ok(writer.write(path.as_bytes()).map_err(|_| Error::new(EIO))?);
-            }
+            Ok(v) => return Ok(v),
+            Err(Error { errno: EXDEV }) => (),
             Err(e) => return Err(e),
         }
+
+        let Some(v) = self.handles.get_async(&id).await else {
+            unreachable!()
+        };
+        let Handle::ResourceExternal((path, _)) = &*v else {
+            unreachable!()
+        };
+        return Ok(writer.write(path.as_bytes()).map_err(|_| Error::new(EIO))?);
     }
 
     async fn flink(&mut self, id: usize, url: &str, ctx: &CallerCtx) -> Result<usize> {
