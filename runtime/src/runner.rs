@@ -3,6 +3,7 @@ use std::sync::Arc;
 use concurrent_queue::ConcurrentQueue;
 
 use crate::{
+    NUM_SHARDS,
     hw::{Bitset, HwInfo},
     sched_setaffinity,
 };
@@ -22,6 +23,9 @@ impl ThreadPool {
         let num_cpus = self.cpuset.entries().count();
         for cpu_id in self.cpuset.entries() {
             let current = *thread_id;
+            if current >= *NUM_SHARDS.get().unwrap() {
+                return;
+            }
             *thread_id += 1;
             let shard = shards[current].take().unwrap();
             self.threads.push((

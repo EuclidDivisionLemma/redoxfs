@@ -93,7 +93,7 @@ pub struct FileScheme<'sock, D: Disk + Send + 'static> {
     scheme_name: RedoxScheme<'sock>,
     mounted_path: String,
     pub(crate) fs: Sharded<FileSystem<D>>,
-    fmap: super::resource::Fmaps,
+    fmap: Arc<super::resource::Fmaps>,
 
     // Map of file id to other scheme's file descriptor.
     other_scheme_fd_map: BTreeMap<u32, Fd>,
@@ -116,7 +116,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             mounted_path,
             fs,
             handles: Arc::new(DashMap::new()),
-            fmap: BTreeMap::new(),
+            fmap: Arc::new(DashMap::new()),
             other_scheme_fd_map: BTreeMap::new(),
             proc_creds_capability: {
                 libredox::Fd::open(
@@ -136,7 +136,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             fs,
             proc_creds_capability: Fd::new(self.proc_creds_capability.raw()),
             handles: self.handles.clone(),
-            fmap: Default::default(),
+            fmap: self.fmap.clone(),
             other_scheme_fd_map: Default::default(),
             socket: self.socket.clone(),
         }
@@ -1036,7 +1036,7 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
             .ok_or(Error::new(EBADF))?
             .with_resource(async |e| {
                 self.fs
-                    .tx(async |tx| e.read(&mut self.fmap, buf, offset, tx).await)
+                    .tx(async |tx| e.read(&self.fmap, buf, offset, tx).await)
                     .await
             })
             .await
@@ -1298,7 +1298,7 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
             .ok_or(Error::new(EBADF))?
             .with_resource(async |file| {
                 self.fs
-                    .tx(async |tx| file.sync(&mut self.fmap, tx).await)
+                    .tx(async |tx| file.sync(self.fmap.as_ref(), tx).await)
                     .await
             })
             .await

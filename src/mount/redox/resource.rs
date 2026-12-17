@@ -3,6 +3,7 @@ use std::slice;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloc::collections::BTreeMap;
+use dashmap::DashMap;
 use libredox::call::MmapArgs;
 use range_tree::RangeTree;
 
@@ -17,7 +18,7 @@ use syscall::{EBADFD, ENOENT, PAGE_SIZE};
 
 use crate::{BLOCK_SIZE, Disk, Node, Transaction, TreePtr};
 
-pub type Fmaps = BTreeMap<u32, FileMmapInfo>;
+pub type Fmaps = DashMap<u32, FileMmapInfo>;
 
 pub trait Resource<D: Disk> {
     fn parent_ptr_opt(&self) -> Option<TreePtr<Node>>;
@@ -32,7 +33,7 @@ pub trait Resource<D: Disk> {
 
     async fn read(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         buf: &mut [u8],
         offset: u64,
         tx: &mut Transaction<'_, D>,
@@ -40,7 +41,7 @@ pub trait Resource<D: Disk> {
 
     async fn write(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         buf: &[u8],
         offset: u64,
         tx: &mut Transaction<'_, D>,
@@ -50,7 +51,7 @@ pub trait Resource<D: Disk> {
 
     async fn fmap(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         flags: MapFlags,
         size: usize,
         offset: u64,
@@ -59,7 +60,7 @@ pub trait Resource<D: Disk> {
 
     async fn funmap(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         offset: u64,
         size: usize,
         tx: &mut Transaction<'_, D>,
@@ -144,7 +145,7 @@ pub trait Resource<D: Disk> {
         Ok(())
     }
 
-    async fn sync(&self, fmaps: &mut Fmaps, tx: &mut Transaction<'_, D>) -> Result<()>;
+    async fn sync(&self, fmaps: &Fmaps, tx: &mut Transaction<'_, D>) -> Result<()>;
 
     async fn truncate(&self, len: u64, tx: &mut Transaction<'_, D>) -> Result<()>;
 
@@ -204,7 +205,7 @@ impl<D: Disk> Resource<D> for DirResource {
 
     async fn read(
         &self,
-        _fmaps: &mut Fmaps,
+        _fmaps: &Fmaps,
         _buf: &mut [u8],
         _offset: u64,
         _tx: &mut Transaction<'_, D>,
@@ -214,7 +215,7 @@ impl<D: Disk> Resource<D> for DirResource {
 
     async fn write(
         &self,
-        _fmaps: &mut Fmaps,
+        _fmaps: &Fmaps,
         _buf: &[u8],
         _offset: u64,
         _tx: &mut Transaction<'_, D>,
@@ -228,7 +229,7 @@ impl<D: Disk> Resource<D> for DirResource {
 
     async fn fmap(
         &self,
-        _fmaps: &mut Fmaps,
+        _fmaps: &Fmaps,
         _flags: MapFlags,
         _size: usize,
         _offset: u64,
@@ -238,7 +239,7 @@ impl<D: Disk> Resource<D> for DirResource {
     }
     async fn funmap(
         &self,
-        _fmaps: &mut Fmaps,
+        _fmaps: &Fmaps,
         _offset: u64,
         _size: usize,
         _tx: &mut Transaction<'_, D>,
@@ -250,7 +251,7 @@ impl<D: Disk> Resource<D> for DirResource {
         Err(Error::new(EBADF))
     }
 
-    async fn sync(&self, _fmaps: &mut Fmaps, _tx: &mut Transaction<'_, D>) -> Result<()> {
+    async fn sync(&self, _fmaps: &Fmaps, _tx: &mut Transaction<'_, D>) -> Result<()> {
         Err(Error::new(EBADF))
     }
 
@@ -431,6 +432,7 @@ pub struct FileMmapInfo {
 }
 
 unsafe impl Send for FileMmapInfo {}
+unsafe impl Sync for FileMmapInfo {}
 
 impl FileMmapInfo {
     pub fn new() -> Self {
@@ -496,7 +498,7 @@ impl<D: Disk> Resource<D> for FileResource {
 
     async fn read(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         buf: &mut [u8],
         offset: u64,
         tx: &mut Transaction<'_, D>,
@@ -545,7 +547,7 @@ impl<D: Disk> Resource<D> for FileResource {
 
     async fn write(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         buf: &[u8],
         offset: u64,
         tx: &mut Transaction<'_, D>,
@@ -559,7 +561,7 @@ impl<D: Disk> Resource<D> for FileResource {
         } else {
             offset
         };
-        if let Some(fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
+        if let Some(mut fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
             fmap_info.version += 1;
         }
         let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -580,7 +582,7 @@ impl<D: Disk> Resource<D> for FileResource {
 
     async fn fmap(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         flags: MapFlags,
         unaligned_size: usize,
         offset: u64,
@@ -603,7 +605,7 @@ impl<D: Disk> Resource<D> for FileResource {
 
         // TODO: Pass entry directory to Resource trait functions, since the node_ptr can be
         // obtained by the caller.
-        let fmap_info = fmaps
+        let mut fmap_info = fmaps
             .get_mut(&self.node_ptr.id())
             .ok_or(Error::new(EBADFD))?;
 
@@ -680,12 +682,12 @@ impl<D: Disk> Resource<D> for FileResource {
 
     async fn funmap(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         offset: u64,
         size: usize,
         tx: &mut Transaction<'_, D>,
     ) -> Result<()> {
-        let fmap_info = fmaps
+        let mut fmap_info = fmaps
             .get_mut(&self.node_ptr.id())
             .ok_or(Error::new(EBADFD))?;
 
@@ -725,7 +727,8 @@ impl<D: Disk> Resource<D> for FileResource {
             if fmap_info.stale() {
                 let fmap = fmaps
                     .remove(&self.node_ptr.id())
-                    .expect("fmap_info must exist");
+                    .expect("fmap_info must exist")
+                    .1;
 
                 if let Err(e) = unsafe { libredox::call::munmap(fmap.base as *mut _, fmap.size) } {
                     log::error!("Munmap error {e}");
@@ -748,13 +751,14 @@ impl<D: Disk> Resource<D> for FileResource {
         }
     }
 
-    async fn sync(&self, fmaps: &mut Fmaps, tx: &mut Transaction<'_, D>) -> Result<()> {
-        if let Some(fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
+    async fn sync(&self, fmaps: &Fmaps, tx: &mut Transaction<'_, D>) -> Result<()> {
+        if let Some(mut fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
+            let fmap_info_base = fmap_info.base;
             for (range, fmap) in fmap_info.ranges.iter_mut() {
                 unsafe {
                     fmap.sync(
                         self.node_ptr,
-                        fmap_info.base,
+                        fmap_info_base,
                         range.start,
                         (range.end - range.start) as usize,
                         tx,
@@ -943,7 +947,7 @@ impl<'a, D: Disk> Resource<D> for OpaqueResource<'a> {
 
     async fn read(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         buf: &mut [u8],
         offset: u64,
         tx: &mut Transaction<'_, D>,
@@ -953,7 +957,7 @@ impl<'a, D: Disk> Resource<D> for OpaqueResource<'a> {
 
     async fn write(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         buf: &[u8],
         offset: u64,
         tx: &mut Transaction<'_, D>,
@@ -967,7 +971,7 @@ impl<'a, D: Disk> Resource<D> for OpaqueResource<'a> {
 
     async fn fmap(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         flags: MapFlags,
         size: usize,
         offset: u64,
@@ -978,7 +982,7 @@ impl<'a, D: Disk> Resource<D> for OpaqueResource<'a> {
 
     async fn funmap(
         &self,
-        fmaps: &mut Fmaps,
+        fmaps: &Fmaps,
         offset: u64,
         size: usize,
         tx: &mut Transaction<'_, D>,
@@ -990,7 +994,7 @@ impl<'a, D: Disk> Resource<D> for OpaqueResource<'a> {
         for_both!(self, fcntl, cmd, arg)
     }
 
-    async fn sync(&self, fmaps: &mut Fmaps, tx: &mut Transaction<'_, D>) -> Result<()> {
+    async fn sync(&self, fmaps: &Fmaps, tx: &mut Transaction<'_, D>) -> Result<()> {
         for_both!(self, sync, fmaps, tx)
     }
 
