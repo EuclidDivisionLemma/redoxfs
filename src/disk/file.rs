@@ -11,20 +11,7 @@ use crate::disk::Disk;
 /// Used on Linux unconditionally. Used on RedoxOS when the disk doesn't support uring.
 pub struct DiskFile {
     path: PathBuf,
-    pub file: File,
-}
-
-impl Clone for DiskFile {
-    fn clone(&self) -> Self {
-        Self {
-            file: std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.path)
-                .expect("Failed to clone DiskFile"),
-            path: self.path.clone(),
-        }
-    }
+    pub file: async_lock::RwLock<File>,
 }
 
 trait ResultExt {
@@ -64,7 +51,7 @@ impl DiskFile {
             .open(path)
             .or_eio()?;
         Ok(DiskFile {
-            file,
+            file: async_lock::RwLock::new(file),
             path: path.to_path_buf(),
         })
     }
@@ -78,7 +65,7 @@ impl DiskFile {
             .or_eio()?;
         file.set_len(size).or_eio()?;
         Ok(DiskFile {
-            file,
+            file: async_lock::RwLock::new(file),
             path: path.to_path_buf(),
         })
     }
@@ -86,22 +73,30 @@ impl DiskFile {
     pub fn from_file(file: File, path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
-            file,
+            file: async_lock::RwLock::new(file),
         }
     }
 }
 
 #[async_trait::async_trait(?Send)]
 impl Disk for DiskFile {
-    async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
-        self.file.read_at(buffer, block * BLOCK_SIZE).or_eio()
+    async unsafe fn read_at(&self, block: u64, buffer: &mut [u8]) -> Result<usize> {
+        self.file
+            .read()
+            .await
+            .read_at(buffer, block * BLOCK_SIZE)
+            .or_eio()
     }
 
-    async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
-        self.file.write_at(buffer, block * BLOCK_SIZE).or_eio()
+    async unsafe fn write_at(&self, block: u64, buffer: &[u8]) -> Result<usize> {
+        self.file
+            .read()
+            .await
+            .write_at(buffer, block * BLOCK_SIZE)
+            .or_eio()
     }
 
-    fn size(&mut self) -> Result<u64> {
-        self.file.seek(SeekFrom::End(0)).or_eio()
+    async fn size(&self) -> Result<u64> {
+        self.file.write().await.seek(SeekFrom::End(0)).or_eio()
     }
 }

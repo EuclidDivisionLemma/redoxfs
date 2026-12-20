@@ -1,3 +1,4 @@
+use core::sync::atomic::AtomicU64;
 use core::unimplemented;
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -52,26 +53,51 @@ impl WaitNotify for Pipe {
     }
 }
 
-pub struct DiskRing {
+pub struct DiskRingInner {
     sq: BlockingProducer<DiskOpSqe>,
     cq: BlockingConsumer<DiskOpCqe>,
+}
+
+pub struct DiskRing {
+    ring: async_lock::Mutex<DiskRingInner>,
     shm_base: *mut u8,
     allocator: BufferPool,
-    next_id: u64,
+    next_id: AtomicU64,
     sectors_per_block: u64,
     disk_size: u64,
     #[allow(unused, reason = "closed on drop")]
     ring_fd: Fd,
     pipe: Pipe,
-    disk_file: DiskFile,
 }
 
+unsafe impl Sync for DiskRing {}
+
 impl DiskRing {
-    pub fn from_fd(ring_fd: Fd, df: DiskFile, disk_size: u64) -> Result<Self> {
+    pub async fn from_fd(ring_fd: Fd, df: DiskFile, disk_size: u64) -> Result<Self> {
+        let (ring, shm_ptr, sector_size, allocator, pipe, ring_fd) =
+            DiskRingInner::from_fd(ring_fd, df).await?;
+        Ok(DiskRing {
+            ring: async_lock::Mutex::new(ring),
+            ring_fd,
+            shm_base: shm_ptr,
+            allocator,
+            next_id: AtomicU64::new(0),
+            sectors_per_block: BLOCK_SIZE / sector_size,
+            disk_size,
+            pipe,
+        })
+    }
+}
+
+impl DiskRingInner {
+    async fn from_fd(
+        ring_fd: Fd,
+        df: DiskFile,
+    ) -> Result<(Self, *mut u8, u64, BufferPool, Pipe, Fd)> {
         use libredox::call::{MmapArgs, mmap};
         use redox_rings::op::{RingCallVerb, RingSetupFlags, RingSetupParams};
 
-        let disk_fd = Fd::new(df.file.as_raw_fd() as usize);
+        let disk_fd = Fd::new(df.file.read().await.as_raw_fd() as usize);
         let sector_size =
             u64::try_from(disk_fd.stat()?.st_blksize).map_err(|_| Error::new(syscall::EINVAL))?;
 
@@ -81,8 +107,6 @@ impl DiskRing {
             );
             return Err(Error::new(syscall::EINVAL));
         }
-
-        let sectors_per_block = BLOCK_SIZE / sector_size;
 
         let mut params = RingSetupParams {
             nr_sq_entries: 256,
@@ -154,19 +178,16 @@ impl DiskRing {
             }
             pool
         };
+        core::mem::forget(df);
 
-        Ok(Self {
-            sq,
-            cq,
-            ring_fd,
-            shm_base: shm_ptr,
+        Ok((
+            Self { sq, cq },
+            shm_ptr,
+            sector_size,
             allocator,
-            next_id: 0,
-            sectors_per_block,
-            disk_size,
-            pipe: Pipe(pipe),
-            disk_file: df,
-        })
+            Pipe(pipe),
+            ring_fd,
+        ))
     }
 
     async fn disk_op<'a, B, I, P, C>(
@@ -175,6 +196,9 @@ impl DiskRing {
         batch: B,
         prepare: P,
         complete: C,
+        pipe: &Pipe,
+        allocator: &'a BufferPool,
+        next_id: &AtomicU64,
     ) -> Result<usize>
     where
         B: Iterator<Item = (u64, I)>,
@@ -194,7 +218,7 @@ impl DiskRing {
 
         let notify_on_tail = |notified: &mut bool, cq: &mut BlockingProducer<DiskOpSqe>| {
             if cq.inner.header.is_wait_head() {
-                self.pipe.notify_on_tail();
+                pipe.notify_on_tail();
             }
 
             *notified = true;
@@ -204,7 +228,7 @@ impl DiskRing {
             let len = chunk.as_ref().len();
 
             let mut buf = loop {
-                if let Some(buf) = self.allocator.acquire_borrowed_slice(
+                if let Some(buf) = allocator.acquire_borrowed_slice(
                     u32::try_from(len).map_err(|_| Error::new(ENOMEM))?,
                     1,
                     AllocationStrategy::Optimal,
@@ -219,8 +243,7 @@ impl DiskRing {
 
             prepare(&chunk, &mut buf);
 
-            let new_id = self.next_id;
-            self.next_id += 1;
+            let new_id = next_id.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
             let sqe = DiskOpSqe {
                 opcode: opcode as u8,
                 block: lba,
@@ -286,34 +309,42 @@ fn pop_cqe(cq: &mut BlockingConsumer<DiskOpCqe>, pipe: &Pipe) -> Result<DiskOpCq
 
 #[async_trait::async_trait(?Send)]
 impl Disk for DiskRing {
-    async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
-        self.disk_op(
+    async unsafe fn read_at(&self, block: u64, buffer: &mut [u8]) -> Result<usize> {
+        let mut ring = self.ring.lock().await;
+        let sectors_per_block = self.sectors_per_block;
+        ring.disk_op(
             DiskOpKind::Read,
-            core::iter::once((block * self.sectors_per_block, buffer)),
+            core::iter::once((block * sectors_per_block, buffer)),
             |_buf, _cmd_buf| {},
             |buf, cmd_buf| buf.copy_from_slice(cmd_buf),
+            &self.pipe,
+            &self.allocator,
+            &self.next_id,
         )
         .await
     }
 
-    async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
+    async unsafe fn write_at(&self, block: u64, buffer: &[u8]) -> Result<usize> {
         unsafe { self.write_at_batched(&[(block, buffer)]).await }
     }
 
-    async unsafe fn write_at_batched(&mut self, batch: &[(u64, &[u8])]) -> Result<usize> {
-        let sectors_per_block = self.sectors_per_block;
-        self.disk_op(
+    async unsafe fn write_at_batched(&self, batch: &[(u64, &[u8])]) -> Result<usize> {
+        let mut ring = self.ring.lock().await;
+        ring.disk_op(
             DiskOpKind::Write,
             batch
                 .iter()
-                .map(|(block, buf)| (*block * sectors_per_block, *buf)),
+                .map(|(block, buf)| (*block * self.sectors_per_block, *buf)),
             |buf, cmd_buf| cmd_buf.copy_from_slice(buf),
             |_buf, _cmd_buf| {},
+            &self.pipe,
+            &self.allocator,
+            &self.next_id,
         )
         .await
     }
 
-    fn size(&mut self) -> Result<u64> {
+    async fn size(&self) -> Result<u64> {
         Ok(self.disk_size)
     }
 }
@@ -323,14 +354,5 @@ impl Drop for DiskRing {
         unsafe {
             let _ = libredox::call::munmap(self.shm_base.cast(), POOL_SIZE as usize);
         }
-    }
-}
-
-impl Clone for DiskRing {
-    fn clone(&self) -> Self {
-        let ring_fd =
-            libredox::call::dup(self.ring_fd.raw(), b"uring").expect("Failed to clone disk ring");
-        DiskRing::from_fd(Fd::new(ring_fd), self.disk_file.clone(), self.disk_size)
-            .expect("failed to create disk ring")
     }
 }

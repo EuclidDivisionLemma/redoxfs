@@ -17,7 +17,6 @@ macro_rules! try_disk {
     };
 }
 
-#[derive(Clone)]
 pub struct DiskSparse {
     pub file: DiskFile,
     pub max_size: u64,
@@ -32,19 +31,21 @@ impl DiskSparse {
 
 #[async_trait::async_trait(?Send)]
 impl Disk for DiskSparse {
-    async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
-        try_disk!(self.file.file.seek(SeekFrom::Start(block * BLOCK_SIZE)));
-        let count = try_disk!(self.file.file.read(buffer));
+    async unsafe fn read_at(&self, block: u64, buffer: &mut [u8]) -> Result<usize> {
+        let mut file = self.file.file.write().await;
+        try_disk!(file.seek(SeekFrom::Start(block * BLOCK_SIZE)));
+        let count = try_disk!(file.read(buffer));
         Ok(count)
     }
 
-    async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
-        try_disk!(self.file.file.seek(SeekFrom::Start(block * BLOCK_SIZE)));
-        let count = try_disk!(self.file.file.write(buffer));
+    async unsafe fn write_at(&self, block: u64, buffer: &[u8]) -> Result<usize> {
+        let mut file = self.file.file.write().await;
+        try_disk!(file.seek(SeekFrom::Start(block * BLOCK_SIZE)));
+        let count = try_disk!(file.write(buffer));
         Ok(count)
     }
 
-    fn size(&mut self) -> Result<u64> {
+    async fn size(&self) -> Result<u64> {
         Ok(self.max_size)
     }
 }

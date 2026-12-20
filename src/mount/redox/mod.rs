@@ -26,7 +26,7 @@ pub static ALL_THREADS_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 pub static SCHEME_REQUEST_QUEUE: ConcurrentQueue<Request> = ConcurrentQueue::unbounded();
 pub static SCHEME_RESPONSE_QUEUE: ConcurrentQueue<Response> = ConcurrentQueue::unbounded();
 
-fn thread_main<D: Disk + Send + 'static>(mut scheme: FileScheme<D>, thread_id: usize) {
+fn thread_main<D: Disk + Send + Sync + 'static>(mut scheme: FileScheme<D>, thread_id: usize) {
     THREAD_ID.with(|e| e.set(thread_id));
     log::trace!("Thread {} starting", THREAD_ID.get());
 
@@ -175,7 +175,7 @@ pub fn mount<D, P, T, F>(
     mut callback: F,
 ) -> io::Result<T>
 where
-    D: Disk + Send + 'static,
+    D: Disk + Send + Sync + 'static,
     P: AsRef<Path>,
     F: FnOnce(&Path) -> T,
 {
