@@ -8,8 +8,7 @@ use core::{
     mem,
     ops::{Deref, DerefMut},
 };
-use runtime::{CowShot, ONGOING_TRANSACTIONS, SINGLE_THREADED, THREADS_READY, TreeDataPosition};
-use std::collections::HashSet;
+use runtime::{ONGOING_TRANSACTIONS, SINGLE_THREADED, THREADS_READY, hw::Bitset};
 use syscall::error::{
     EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ERANGE, Error, Result,
 };
@@ -21,7 +20,7 @@ use crate::{
     TreeData, TreeList, TreePtr,
     filesystem::{WriteCacheElementType, encryption},
     htree::{self, HTreeHash, HTreeNode, HTreePtr},
-    tree::TREE_INSERTIONS,
+    tree::{CowShot, TREE_INSERTIONS, TreeDataPosition},
 };
 
 pub static GLOBAL_TRANSACTION_LOCK: async_lock::Mutex<Option<CowShot>> =
@@ -329,8 +328,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
             assert!(self.header_changed);
         }
 
-        let mut new_cowshot = runtime::CowShot::default();
-        let mut upd = BTreeMap::new();
+        let mut new_cowshot = CowShot::default();
+        let mut upd: BTreeMap<u8, Vec<_>> = BTreeMap::new();
 
         while let Some((block_addr, mut r#type)) = self.write_cache.pop_first() {
             let mut data = match r#type {
@@ -339,37 +338,56 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 WriteCacheElementType::CoW {
                     position,
                     tree_level,
-                    ref indices,
+                    ref mut indices,
                     ref mut data,
                 } => {
-                    // the actual generic type doesnt matter as `TreeList` just contains ptrs
-                    let tree_list = plain::from_bytes::<TreeList<()>>(data.as_slice())
-                        .expect("byte buf and treelist should be inter-convertible");
-                    let old = indices
-                        .iter()
-                        .map(|index| (*index, tree_list.ptrs[*index]))
-                        .collect::<Vec<_>>();
+                    if let Some(old_cowshot_data) = cowshot.as_ref().map(|e| e.data(tree_level)) {
+                        let treelist = plain::from_mut_bytes::<TreeList<()>>(data)
+                            .expect("byte buf tree list");
 
-                    if cowshot
-                        .as_mut()
-                        .map(|e| e.compare_and_replace(tree_level, data.as_mut_slice(), position))
-                        .unwrap_or(false)
-                    {
-                        let tree_list = plain::from_mut_bytes::<TreeList<()>>(data.as_mut_slice())
-                            .expect("byte buf and treelist should be inter-convertible");
-                        old.into_iter().for_each(|(index, ptr)| {
-                            tree_list.ptrs[index] = ptr;
-                            if tree_level == 0 {
-                                tree_list.set_branch_full(index, true);
-                            }
-                        });
+                        old_cowshot_data
+                            .iter()
+                            .find(|old_data| {
+                                old_data.position.expect("Expected position") == position
+                            })
+                            .map(|old_data| {
+                                old_data
+                                    .data
+                                    .iter()
+                                    // if the CoW-copied node contains an index that the
+                                    // cowshot contains, it should not be modified, since it is newer
+                                    .filter(|(i, _)| !indices.get(**i))
+                                    .for_each(|(i, e)| {
+                                        treelist.ptrs[*i] = e.clone();
+                                        // the the ptr at index is copied from cowshot,
+                                        // the present transaction doesn't know that the index was
+                                        // modified in the previous transaction, so copy and
+                                        // set it to full.
+                                        if tree_level == 0 {
+                                            treelist.set_branch_full(*i, true);
+                                        }
+                                    })
+                            });
                     }
 
-                    upd.entry(tree_level)
-                        .and_modify(|v: &mut Vec<_>| {
-                            v.push((indices.clone(), block_addr, data.clone(), position))
-                        })
-                        .or_insert(vec![(indices.clone(), block_addr, data.clone(), position)]);
+                    if let Some(v) = upd.get_mut(&tree_level) {
+                        v.push((
+                            block_addr,
+                            core::mem::replace(indices, Bitset::empty(0)),
+                            position,
+                            core::mem::take(data),
+                        ));
+                    } else {
+                        upd.insert(
+                            tree_level,
+                            vec![(
+                                block_addr,
+                                core::mem::replace(indices, Bitset::empty(0)),
+                                position,
+                                core::mem::take(data),
+                            )],
+                        );
+                    }
 
                     continue;
                 }
@@ -393,15 +411,17 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 let Some(v) = upd.remove(&level) else {
                     unreachable!("CoW must copy all levels")
                 };
-                for (_, new_addr, data, position) in v {
-                    new_cowshot.set_data(level, &data, position);
 
-                    let this_level = BlockData::new(new_addr, data);
+                for (new_addr, indices, position, mut new_data) in v {
+                    new_cowshot.set_data(level, &new_data, position, indices);
+                    encryption::redoxfs_encrypt(new_data.as_mut_slice(), new_addr);
+
+                    let this_level = BlockData::new(new_addr, new_data);
                     let this_level_ptr = this_level.create_ptr();
                     unsafe {
                         self.fs
                             .disk
-                            .write_at(this_level.addr().index(), this_level.data())
+                            .write_at(new_addr.index(), this_level.data())
                             .await?;
                     }
 
@@ -411,19 +431,19 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
                     let next_level_v = upd.get_mut(&(level + 1)).expect("CoW must copy all levels");
 
-                    let (next_level_indices, _, next_level_data, _) = next_level_v
+                    let (_, next_level_indices, _, next_level_data) = next_level_v
                         .iter_mut()
-                        .find(|(_, _, _, next_level_position)| {
+                        .find(|(_, _, next_level_position, _)| {
                             next_level_position.is_parent(position)
                         })
                         .expect("l");
                     let next_level_data = plain::from_mut_bytes::<TreeList<()>>(next_level_data)
                         .expect("byte buf and tree list must be interconvertible");
                     let correct_index = next_level_indices
-                        .iter()
-                        .find(|index| next_level_data.ptrs[**index].addr() == this_level_ptr.addr())
+                        .entries()
+                        .find(|index| next_level_data.ptrs[*index].addr() == this_level_ptr.addr())
                         .expect("correct index must be found");
-                    next_level_data.ptrs[*correct_index] = unsafe { this_level_ptr.cast() };
+                    next_level_data.ptrs[correct_index] = unsafe { this_level_ptr.cast() };
                 }
                 level += 1;
             };
@@ -449,7 +469,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         self.header_changed = false;
         if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) && num_cow_levels == 4 {
-            cowshot.as_mut().map(|e| *e = new_cowshot);
+            *cowshot = Some(new_cowshot);
         };
         Ok(true)
     }
@@ -609,14 +629,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     data,
                 } = &mut cache_element
                 {
-                    assert!(
-                        position == *existing_position,
-                        "{:?}, {:?}",
-                        position,
-                        *existing_position
-                    );
+                    assert!(position == *existing_position);
                     assert!(level == *existing_level);
-                    indices.insert(index);
+                    indices.set(index);
                     *data = block.data().to_vec();
                     self.write_cache.insert(block.addr(), cache_element);
 
@@ -632,9 +647,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     position,
                     tree_level: level,
                     indices: {
-                        let mut h = HashSet::new();
-                        h.insert(index);
-                        h
+                        let mut set = Bitset::empty(254);
+                        set.set(index);
+                        set
                     },
                     data: block.data().to_vec(),
                 },

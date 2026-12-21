@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use aes::Aes128;
 use alloc::{collections::VecDeque, sync::Arc, vec};
-use runtime::Shard;
+use runtime::{Shard, hw::Bitset};
 use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::Xts128;
 
@@ -10,7 +10,7 @@ use xts_mode::Xts128;
 use crate::{AllocEntry, AllocList, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
 use crate::{
     Allocator, BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, HEADER_RING, Header,
-    RECORD_SIZE, Transaction,
+    RECORD_SIZE, Transaction, tree::TreeDataPosition,
 };
 
 fn compress_cache() -> Vec<u8> {
@@ -435,9 +435,9 @@ pub mod encryption {
 pub enum WriteCacheElementType {
     Write(Vec<u8>),
     CoW {
-        position: runtime::TreeDataPosition,
+        position: TreeDataPosition,
         tree_level: u8,
-        indices: HashSet<usize>,
+        indices: Bitset,
         data: Vec<u8>,
     },
 }

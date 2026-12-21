@@ -1,5 +1,7 @@
 use core::{marker::PhantomData, mem, ops, slice, sync::atomic::AtomicU64};
 use endian_num::Le;
+use runtime::hw::Bitset;
+use std::collections::HashMap;
 
 use crate::{BlockLevel, BlockPtr, BlockRaw, BlockTrait};
 
@@ -65,6 +67,7 @@ impl<T> TreeData<T> {
 /// A list of pointers to blocks of type `T`.
 /// This is one level of a [`Tree`], defined above.
 #[repr(C, packed)]
+#[derive(Debug)]
 pub struct TreeList<T> {
     pub ptrs: [BlockPtr<T>; TREE_LIST_ENTRIES],
     pub full_flags: [u128; 2],
@@ -291,5 +294,115 @@ mod tests {
         let bytes = ptr.to_bytes();
         let ptr2: TreePtr<BlockRaw> = TreePtr::from_bytes(bytes);
         assert_eq!(ptr.id(), ptr2.id());
+    }
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum TreeDataPosition {
+    L3,
+    L2(usize),
+    L1(usize, usize),
+    L0(usize, usize, usize),
+}
+
+impl TreeDataPosition {
+    pub fn level(&self) -> u8 {
+        match self {
+            TreeDataPosition::L3 => 3,
+            TreeDataPosition::L2(_) => 2,
+            TreeDataPosition::L1(_, _) => 1,
+            TreeDataPosition::L0(_, _, _) => 0,
+        }
+    }
+
+    pub fn indices(&self) -> (Option<usize>, Option<usize>, Option<usize>) {
+        match *self {
+            TreeDataPosition::L3 => (None, None, None),
+            TreeDataPosition::L2(i3) => (Some(i3), None, None),
+            TreeDataPosition::L1(i3, i2) => (Some(i3), Some(i2), None),
+            TreeDataPosition::L0(i3, i2, i1) => (Some(i3), Some(i2), Some(i1)),
+        }
+    }
+
+    pub fn is_parent(&self, possible_child: Self) -> bool {
+        match *self {
+            TreeDataPosition::L3 => possible_child.level() == 2,
+            TreeDataPosition::L2(i3) => {
+                possible_child.level() == 1
+                    && possible_child.indices().0.expect("Level 2 must have i3") == i3
+            }
+            TreeDataPosition::L1(i3, i2) => {
+                if possible_child.level() != 0 {
+                    return false;
+                }
+                let (child_i3, child_i2) = (
+                    possible_child.indices().0.expect("Level 1 must have i3"),
+                    possible_child.indices().1.expect("Level 1 must have i3"),
+                );
+                i3 == child_i3 && i2 == child_i2
+            }
+            TreeDataPosition::L0(_, _, _) => unimplemented!("cannot check parentage"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CowShotData {
+    pub position: Option<TreeDataPosition>,
+    pub data: HashMap<usize, BlockPtr<()>>,
+}
+
+#[derive(Default, Debug)]
+pub struct CowShot {
+    l0: Vec<CowShotData>,
+    l1: Vec<CowShotData>,
+    l2: Vec<CowShotData>,
+    l3: Vec<CowShotData>,
+}
+
+impl CowShot {
+    pub fn data(&self, level: u8) -> &Vec<CowShotData> {
+        let tree_nodes = match level {
+            0 => &self.l0,
+            1 => &self.l1,
+            2 => &self.l2,
+            3 => &self.l3,
+            _ => unreachable!(),
+        };
+        // there can only be one tree node at level 3 which is the root node
+        if level == 3 {
+            assert!(tree_nodes.len() == 1);
+        }
+
+        tree_nodes
+    }
+
+    pub fn set_data(
+        &mut self,
+        level: u8,
+        data: &[u8],
+        position: TreeDataPosition,
+        indices: Bitset,
+    ) {
+        assert!(level == position.level());
+
+        let tree_nodes = match level {
+            0 => &mut self.l0,
+            1 => &mut self.l1,
+            2 => &mut self.l2,
+            3 => &mut self.l3,
+            _ => unreachable!(),
+        };
+        tree_nodes.push(CowShotData {
+            position: Some(position),
+            data: {
+                let mut h = HashMap::new();
+                let data = plain::from_bytes::<TreeList<()>>(data).expect("byte buf, tree list");
+                indices.entries().for_each(|i| {
+                    h.insert(i, data.ptrs[i]);
+                });
+                h
+            },
+        });
     }
 }
