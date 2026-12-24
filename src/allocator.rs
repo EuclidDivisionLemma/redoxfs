@@ -1,5 +1,5 @@
 use alloc::{collections::BTreeSet, vec::Vec};
-use core::{fmt, mem, num::NonZeroU64, ops, slice, sync::atomic::AtomicU64};
+use core::{fmt, mem, ops, slice, sync::atomic::AtomicUsize};
 use endian_num::Le;
 use runtime::SINGLE_THREADED;
 
@@ -11,7 +11,7 @@ pub const RELEASE_LIST_ENTRIES: usize = (BLOCK_SIZE as usize
     - mem::size_of::<BlockPtr<ReleaseList>>())
     / mem::size_of::<TreePtr<Node>>();
 
-static ALLOC_USEABLE_SIZE: AtomicU64 = AtomicU64::new(0);
+static ALLOC_UNUSEABLE: AtomicUsize = AtomicUsize::new(0);
 
 /// The RedoxFS block allocator. This struct manages all "data" blocks in RedoxFS
 /// (i.e, all blocks that aren't reserved or part of the header chain).
@@ -39,7 +39,7 @@ pub struct Allocator {
     ///
     /// Each inner array contains a list of free block indices,
     levels: Vec<BTreeSet<u64>>,
-    unusable: Vec<BTreeSet<u64>>,
+    unusable: Vec<BlockAddr>,
 }
 
 impl Allocator {
@@ -54,10 +54,11 @@ impl Allocator {
             let level_size = 1 << level;
             free += self.levels[level].len() as u64 * level_size;
         }
-        for level in 0..self.unusable.len() {
-            let level_size = 1 << level;
-            free += self.levels[level].len() as u64 * level_size;
-        }
+        free += self
+            .unusable
+            .iter()
+            .map(|e| e.level().blocks::<u64>())
+            .sum::<u64>();
         free
     }
 
@@ -92,7 +93,6 @@ impl Allocator {
             let level_size = 1 << level;
             self.levels[level].insert(index + level_size);
         }
-        ALLOC_USEABLE_SIZE.fetch_sub(BLOCK_SIZE, core::sync::atomic::Ordering::Relaxed);
 
         Some(unsafe { BlockAddr::new(index, meta) })
     }
@@ -131,8 +131,6 @@ impl Allocator {
             }
         }
 
-        ALLOC_USEABLE_SIZE.fetch_sub(BLOCK_SIZE, core::sync::atomic::Ordering::Relaxed);
-
         Some(unsafe { BlockAddr::new(index_opt?, exact_addr.meta()) })
     }
 
@@ -148,11 +146,11 @@ impl Allocator {
     /// Deallocate the given block, marking it "free" so that it can be re-used later.
     pub fn deallocate_inner(&mut self, addr: BlockAddr, recycle: bool) {
         let levels = if recycle {
-            ALLOC_USEABLE_SIZE
-                .fetch_add(addr.level().bytes(), core::sync::atomic::Ordering::Relaxed);
             &mut self.levels
         } else {
-            &mut self.unusable
+            ALLOC_UNUSEABLE.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            self.unusable.push(addr);
+            return;
         };
         // When we deallocate, we check if block we're deallocating has a free sibling.
         // If it does, we join the two to create one free block in the next (higher) level.
@@ -204,14 +202,7 @@ impl Allocator {
 
     pub fn recyle(&mut self) {
         let old = core::mem::take(&mut self.unusable);
-        for (level, blocks) in old.into_iter().enumerate() {
-            for block in blocks {
-                self.deallocate_inner(
-                    unsafe { BlockAddr::new(block, BlockMeta::new(BlockLevel(level))) },
-                    true,
-                );
-            }
-        }
+        old.into_iter().for_each(|e| self.deallocate_inner(e, true));
     }
 }
 
@@ -432,7 +423,6 @@ fn allocator_test() {
     }
 }
 
-pub fn get_useable_size() -> NonZeroU64 {
-    NonZeroU64::new(ALLOC_USEABLE_SIZE.load(core::sync::atomic::Ordering::Relaxed))
-        .expect("ALLOC_USEABLE_SIZE expected to be initialsed")
+pub fn get_unuseable_count() -> usize {
+    ALLOC_UNUSEABLE.load(core::sync::atomic::Ordering::Relaxed)
 }

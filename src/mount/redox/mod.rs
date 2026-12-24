@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use syscall::{EAGAIN, Result};
 
-use crate::{Allocator, Disk, FileSystem, IS_UMT, allocator::get_useable_size};
+use crate::{Allocator, Disk, FileSystem, IS_UMT, allocator::get_unuseable_count};
 
 use self::scheme::FileScheme;
 
@@ -110,7 +110,7 @@ async fn handle<D: Disk + Send + 'static>(
                 Ok(Some(req)) => {
                     log::trace!("Found request {:?}", req);
 
-                    if get_useable_size().get() < 20000000 {
+                    if get_unuseable_count() >= 250000 {
                         while ONGOING_TRANSACTIONS.load(Ordering::Relaxed) != 0 {
                             yield_now().await;
                         }
