@@ -171,16 +171,14 @@ async fn filesystem_by_path(
 
         #[cfg(target_os = "redox")]
         let disk = match DiskFile::open(Path::new(path)) {
-            Ok(df) => {
+            Ok(mut df) => {
                 use redoxfs::Disk;
 
-                let disk_size = df.size().await.unwrap_or(0);
-                let fd = df.file.read().await.as_raw_fd() as usize;
-
-                match libredox::call::dup(fd, b"uring") {
+                let disk_size = df.size().unwrap_or(0);
+                match libredox::call::dup(df.file.as_raw_fd() as usize, b"uring") {
                     Ok(ring_fd) => {
                         let ring_fd = libredox::Fd::new(ring_fd);
-                        DynDisk::DiskRing(DiskRing::from_fd(ring_fd, df, disk_size).await.unwrap())
+                        DynDisk::DiskRing(DiskRing::from_fd(ring_fd, df, disk_size).unwrap())
                     }
 
                     Err(err) => {

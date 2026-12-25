@@ -88,7 +88,7 @@ impl<D: Disk + Send + 'static> Handle<D> {
     }
 }
 
-pub struct FileScheme<'sock, D: Disk + Send + Sync + 'static> {
+pub struct FileScheme<'sock, D: Disk + Send + 'static> {
     scheme_name: RedoxScheme<'sock>,
     mounted_path: String,
     pub(crate) fs: Sharded<FileSystem<D>>,
@@ -102,7 +102,7 @@ pub struct FileScheme<'sock, D: Disk + Send + Sync + 'static> {
     socket: Arc<Socket>,
 }
 
-impl<'sock, D: Disk + Send + Sync + 'static> FileScheme<'sock, D> {
+impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
     pub fn new(
         scheme_name: String,
         mounted_path: String,
@@ -965,7 +965,7 @@ pub async fn resolve_path<'a, 'b, D: Disk + Send + 'static>(
     Ok(dir_path.join_checked(path).canonical())
 }
 
-impl<'sock, D: Disk + Send + Sync + 'static> SchemeAsync for FileScheme<'sock, D> {
+impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
     fn scheme_root(&mut self) -> Result<usize> {
         let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         block_on(self.handles.insert_async(id, Handle::SchemeRoot))

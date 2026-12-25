@@ -1,5 +1,4 @@
-use core::hash::BuildHasher;
-use fixed_cache::Cache;
+use std::collections::{HashMap, VecDeque};
 use std::{cmp, ptr};
 use syscall::error::Result;
 
@@ -12,9 +11,12 @@ fn copy_memory(src: &[u8], dest: &mut [u8]) -> usize {
     len
 }
 
-pub struct DiskCache<T> {
+#[derive(Clone)]
+pub struct DiskCache<T: Clone> {
     inner: T,
-    cache: Cache<u64, [u8; BLOCK_SIZE as usize], SeaHashBuilder>,
+    cache: HashMap<u64, [u8; BLOCK_SIZE as usize]>,
+    order: VecDeque<u64>,
+    size: usize,
 }
 
 impl<T: Disk> DiskCache<T> {
@@ -23,18 +25,26 @@ impl<T: Disk> DiskCache<T> {
         let size = 16 * 1024 * 1024 / BLOCK_SIZE as usize;
         DiskCache {
             inner,
-            cache: Cache::new(size, SeaHashBuilder),
+            cache: HashMap::with_capacity(size),
+            order: VecDeque::with_capacity(size),
+            size,
         }
     }
 
-    fn insert(&self, i: u64, data: [u8; BLOCK_SIZE as usize]) {
+    fn insert(&mut self, i: u64, data: [u8; BLOCK_SIZE as usize]) {
+        while self.order.len() >= self.size {
+            let removed = self.order.pop_front().unwrap();
+            self.cache.remove(&removed);
+        }
+
         self.cache.insert(i, data);
+        self.order.push_back(i);
     }
 }
 
 #[async_trait::async_trait(?Send)]
 impl<T: Disk> Disk for DiskCache<T> {
-    async unsafe fn read_at(&self, block: u64, buffer: &mut [u8]) -> Result<usize> {
+    async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         // println!("Cache read at {}", block);
 
         let mut read = 0;
@@ -46,9 +56,8 @@ impl<T: Disk> Disk for DiskCache<T> {
             let buffer_j = cmp::min(buffer_i + BLOCK_SIZE as usize, buffer.len());
             let buffer_slice = &mut buffer[buffer_i..buffer_j];
 
-            if let Some(cache_buf) = self.cache.remove(&block_i) {
-                read += copy_memory(cache_buf.as_slice(), buffer_slice);
-                self.cache.insert(block_i, cache_buf);
+            if let Some(cache_buf) = self.cache.get_mut(&block_i) {
+                read += copy_memory(cache_buf, buffer_slice);
             } else {
                 failed = true;
                 break;
@@ -75,7 +84,7 @@ impl<T: Disk> Disk for DiskCache<T> {
         Ok(read)
     }
 
-    async unsafe fn write_at(&self, block: u64, buffer: &[u8]) -> Result<usize> {
+    async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
         //TODO: Write only blocks that have changed
         // println!("Cache write at {}", block);
 
@@ -97,7 +106,7 @@ impl<T: Disk> Disk for DiskCache<T> {
         Ok(written)
     }
 
-    async unsafe fn write_at_batched(&self, batch: &[(u64, &[u8])]) -> Result<usize> {
+    async unsafe fn write_at_batched(&mut self, batch: &[(u64, &[u8])]) -> Result<usize> {
         //TODO: Write only blocks that have changed
         // println!("Cache write at {}", block);
 
@@ -122,17 +131,7 @@ impl<T: Disk> Disk for DiskCache<T> {
         Ok(written)
     }
 
-    async fn size(&self) -> Result<u64> {
-        self.inner.size().await
-    }
-}
-
-struct SeaHashBuilder;
-
-impl BuildHasher for SeaHashBuilder {
-    type Hasher = seahash::SeaHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        seahash::SeaHasher::new()
+    fn size(&mut self) -> Result<u64> {
+        self.inner.size()
     }
 }

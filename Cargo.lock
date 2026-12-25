@@ -377,12 +377,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "equivalent"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
-
-[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -417,16 +411,6 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
-name = "fixed-cache"
-version = "0.1.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57b811067c17dd16568d50c522f03fa65227c7f602c88f77d38e7842c51ba964"
-dependencies = [
- "equivalent",
- "rapidhash",
-]
 
 [[package]]
 name = "fuser"
@@ -775,15 +759,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25360c805d5f69f6bc20297c3657a24e75c989da1de208a8168240b1f92816e4"
 
 [[package]]
-name = "rapidhash"
-version = "4.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "redox-buffer-pool"
 version = "0.6.1"
 source = "git+https://gitlab.redox-os.org/redox-os/redox-buffer-pool.git#717f6a7d1fa3b6db27c8924b6e5237f1f505d9f1"
@@ -852,7 +827,6 @@ dependencies = [
  "concurrent-queue",
  "endian-num",
  "env_logger",
- "fixed-cache",
  "fuser",
  "futures-lite",
  "getrandom",
@@ -937,12 +911,6 @@ dependencies = [
  "linux-raw-sys",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "rustversion"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "saa"

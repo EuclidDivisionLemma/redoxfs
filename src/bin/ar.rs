@@ -82,7 +82,7 @@ async fn main() {
                 }
             };
 
-            if let Err(err) = fs.disk.file.read().await.set_len(size) {
+            if let Err(err) = fs.disk.lock().await.file.set_len(size) {
                 println!(
                     "redoxfs-ar: failed to truncate {} to {}: {}",
                     disk_path, size, err

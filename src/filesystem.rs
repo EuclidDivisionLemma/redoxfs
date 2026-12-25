@@ -20,7 +20,7 @@ fn compress_cache() -> Vec<u8> {
 /// A file system
 pub struct FileSystem<D: Disk> {
     //TODO: make private
-    pub disk: Arc<D>,
+    pub disk: Arc<async_lock::Mutex<D>>,
     //TODO: make private
     block: u64,
     //TODO: make private
@@ -35,7 +35,7 @@ pub struct FileSystem<D: Disk> {
 impl<D: Disk> FileSystem<D> {
     /// Open a file system on a disk
     pub async fn open(
-        disk: D,
+        mut disk: D,
         password_opt: Option<&[u8]>,
         block_opt: Option<u64>,
         cleanup: bool,
@@ -93,10 +93,10 @@ impl<D: Disk> FileSystem<D> {
                 encryption::init(e);
                 Option::<Xts128<Aes128>>::None
             });
-            let size = disk.size().await.unwrap().div_ceil(BLOCK_SIZE);
+            let size = disk.size().unwrap().div_ceil(BLOCK_SIZE);
 
             let mut fs = FileSystem {
-                disk: Arc::new(disk),
+                disk: Arc::new(async_lock::Mutex::new(disk)),
                 block,
                 header: Arc::new(async_lock::RwLock::new(header)),
                 allocator: Arc::new(async_lock::Mutex::new(Allocator::default())),
@@ -145,13 +145,13 @@ impl<D: Disk> FileSystem<D> {
     /// We need to pass ctime and ctime_nsec in order to initialize the unix timestamps
     #[cfg(feature = "std")]
     pub async fn create_reserved(
-        disk: D,
+        mut disk: D,
         password_opt: Option<&[u8]>,
         reserved: &[u8],
         ctime: u64,
         ctime_nsec: u32,
     ) -> Result<Self> {
-        let disk_size = disk.size().await?;
+        let disk_size = disk.size()?;
         let disk_blocks = disk_size / BLOCK_SIZE;
         let block_offset = (reserved.len() as u64).div_ceil(BLOCK_SIZE);
         if disk_blocks < (block_offset + HEADER_RING + 4) {
@@ -194,10 +194,10 @@ impl<D: Disk> FileSystem<D> {
             Option::<Xts128<Aes128>>::None
         });
 
-        let size = disk.size().await.unwrap().div_ceil(BLOCK_SIZE);
+        let size = disk.size().unwrap().div_ceil(BLOCK_SIZE);
 
         let mut fs = FileSystem {
-            disk: Arc::new(disk),
+            disk: Arc::new(async_lock::Mutex::new(disk)),
             block: block_offset,
             header: Arc::new(async_lock::RwLock::new(header)),
             allocator: Arc::new(async_lock::Mutex::new(Allocator::default())),
@@ -207,7 +207,13 @@ impl<D: Disk> FileSystem<D> {
         };
 
         // Write header generation zero
-        let count = unsafe { fs.disk.write_at(fs.block, &fs.header.read().await).await? };
+        let count = unsafe {
+            fs.disk
+                .lock()
+                .await
+                .write_at(fs.block, &fs.header.read().await)
+                .await?
+        };
         if count != size_of::<Header>() {
             // Wrote wrong number of bytes
             #[cfg(feature = "log")]
@@ -338,6 +344,8 @@ impl<D: Disk> FileSystem<D> {
         let gen_block = generation % HEADER_RING;
         unsafe {
             self.disk
+                .lock()
+                .await
                 .write_at(self.reserved_blocks() + gen_block, &header)
                 .await?;
         }
@@ -373,7 +381,7 @@ impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
     }
 }
 
-impl<D: Disk + Send + Sync> Shard for FileSystem<D> {
+impl<D: Disk + Send> Shard for FileSystem<D> {
     fn shards(self, num_shards: usize) -> impl Iterator<Item = Self> {
         ShardedFileSystemIter {
             current: 0,

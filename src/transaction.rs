@@ -411,6 +411,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe {
                 self.fs
                     .disk
+                    .lock()
+                    .await
                     .write_at(block_addr.index(), data.as_slice())
                     .await?;
             }
@@ -436,6 +438,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     unsafe {
                         self.fs
                             .disk
+                            .lock()
+                            .await
                             .write_at(new_addr.index(), this_level.data())
                             .await?;
                     }
@@ -514,6 +518,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
             unsafe {
                 self.fs
                     .disk
+                    .lock()
+                    .await
                     .read_at(self.fs.reserved_blocks() + ptr.addr().index(), &mut data)
                     .await?;
             };

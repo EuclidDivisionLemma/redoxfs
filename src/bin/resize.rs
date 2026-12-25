@@ -8,8 +8,9 @@ use uuid::Uuid;
 async fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(), String> {
     let disk_size = fs
         .disk
-        .size()
+        .lock()
         .await
+        .size()
         .map_err(|err| format!("failed to read disk size: {}", err))?;
 
     // Find contiguous free region
