@@ -183,11 +183,12 @@ where
     THREAD_ID.set(usize::MAX);
     let hw_info = runtime::hw::init();
 
-    if hw_info.cpuset().entries().count() < 2 {
-        log::error!("RedoxFS needs at least 2 CPUs to work");
+    if hw_info.cpuset().entries().count() < 3 {
+        log::error!("RedoxFS needs at least 3 CPUs to work");
         std::process::exit(-1);
     }
-    let num_shards = hw_info.cpuset().entries().count() - 1;
+    // leave one cpu for this thread and another CPU for all other processes
+    let num_shards = hw_info.cpuset().entries().count() - 2;
 
     if num_shards == 1 {
         SINGLE_THREADED.store(true, Ordering::Relaxed);
