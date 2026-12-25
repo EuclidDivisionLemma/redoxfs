@@ -45,10 +45,8 @@ where
     let res = with_redoxfs(async move |fs| {
         // At redox, we mount on /scheme/ path, no need an empty dir
         if cfg!(not(target_os = "redox")) {
-            if let Err(e) = dbg!(fs::create_dir(dbg!(&mount_path)))
-                && e.kind() == ErrorKind::AlreadyExists
-            {
-                Err::<(), _>(e).unwrap();
+            if !Path::new(&mount_path).exists() {
+                dbg!(fs::create_dir(dbg!(&mount_path))).unwrap();
             }
         } else {
             //FIXME: cargo_bin is broken when cross compiling. This is redoxer specific workaround

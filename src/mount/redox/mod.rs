@@ -7,7 +7,8 @@ use redox_scheme::{
     scheme::{SchemeAsync, SchemeState},
 };
 use runtime::{
-    NUM_SHARDS, ONGOING_TRANSACTIONS, Runtime, Shard, Sharded, THREAD_ID, THREADS_READY,
+    NUM_SHARDS, ONGOING_TRANSACTIONS, Runtime, SINGLE_THREADED, Shard, Sharded, THREAD_ID,
+    THREADS_READY,
 };
 use std::io;
 use std::path::Path;
@@ -187,6 +188,10 @@ where
         std::process::exit(-1);
     }
     let num_shards = hw_info.cpuset().entries().count() - 1;
+
+    if num_shards == 1 {
+        SINGLE_THREADED.store(true, Ordering::Relaxed);
+    }
     NUM_SHARDS.set(num_shards).unwrap();
 
     let mut runtime = Runtime::<FileScheme<D>>::new(hw_info);

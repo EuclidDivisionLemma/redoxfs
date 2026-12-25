@@ -81,6 +81,7 @@ pub struct Transaction<'a, D: Disk> {
     allocator_log: VecDeque<AllocEntry>,
     deallocate: Vec<BlockAddr>,
     pub(crate) write_cache: BTreeMap<BlockAddr, WriteCacheElementType>,
+    started: std::time::Instant,
     /// Whether or not this transaction incremented [`TREE_INSERTIONS`].
     /// Every transaction can increment it at most once.
     pub skip_incremented: bool,
@@ -100,6 +101,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             deallocate: Vec::new(),
             write_cache: BTreeMap::new(),
             skip_incremented: false,
+            started: std::time::Instant::now(),
         }
     }
 
@@ -319,7 +321,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
         force_squash: bool,
         cowshot: &mut Option<CowShot>,
     ) -> Result<bool> {
+        // Make sure alloc is synced
         self.sync_allocator(force_squash).await?;
+
         // Write all items in write cache
 
         if !self.write_cache.is_empty() {
@@ -341,7 +345,15 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     ref mut indices,
                     ref mut data,
                 } => {
-                    if let Some(old_cowshot_data) = cowshot.as_ref().map(|e| e.data(tree_level)) {
+                    let mut should_push = false;
+                    if !SINGLE_THREADED.load(core::sync::atomic::Ordering::Relaxed)
+                        && cowshot
+                            .as_ref()
+                            .map(|e| self.started < e.time.expect("Expected time"))
+                            .unwrap_or(false)
+                        && let Some(old_cowshot_data) = cowshot.as_ref().map(|e| e.data(tree_level))
+                    {
+                        should_push = true;
                         let treelist = plain::from_mut_bytes::<TreeList<()>>(data)
                             .expect("byte buf tree list");
 
@@ -370,26 +382,29 @@ impl<'a, D: Disk> Transaction<'a, D> {
                             });
                     }
 
-                    if let Some(v) = upd.get_mut(&tree_level) {
-                        v.push((
-                            block_addr,
-                            core::mem::replace(indices, Bitset::empty(0)),
-                            position,
-                            core::mem::take(data),
-                        ));
-                    } else {
-                        upd.insert(
-                            tree_level,
-                            vec![(
+                    if should_push {
+                        if let Some(v) = upd.get_mut(&tree_level) {
+                            v.push((
                                 block_addr,
                                 core::mem::replace(indices, Bitset::empty(0)),
                                 position,
                                 core::mem::take(data),
-                            )],
-                        );
+                            ));
+                        } else {
+                            upd.insert(
+                                tree_level,
+                                vec![(
+                                    block_addr,
+                                    core::mem::replace(indices, Bitset::empty(0)),
+                                    position,
+                                    core::mem::take(data),
+                                )],
+                            );
+                        }
+                        continue;
+                    } else {
+                        core::mem::take(data)
                     }
-
-                    continue;
                 }
             };
             encryption::redoxfs_encrypt(data.as_mut_slice(), block_addr);
@@ -449,7 +464,6 @@ impl<'a, D: Disk> Transaction<'a, D> {
             };
             self.header.tree = last_level_ptr;
         };
-
         assert!(self.write_cache.is_empty());
 
         // Do nothing if there are no changes to write.
@@ -469,6 +483,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         self.header_changed = false;
         if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) && num_cow_levels == 4 {
+            new_cowshot.time = Some(std::time::Instant::now());
             *cowshot = Some(new_cowshot);
         };
         Ok(true)

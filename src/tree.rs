@@ -1,7 +1,7 @@
 use core::{marker::PhantomData, mem, ops, slice, sync::atomic::AtomicU64};
 use endian_num::Le;
 use runtime::hw::Bitset;
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 use crate::{BlockLevel, BlockPtr, BlockRaw, BlockTrait};
 
@@ -358,6 +358,7 @@ pub struct CowShot {
     l1: Vec<CowShotData>,
     l2: Vec<CowShotData>,
     l3: Vec<CowShotData>,
+    pub time: Option<Instant>,
 }
 
 impl CowShot {
