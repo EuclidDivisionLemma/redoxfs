@@ -214,7 +214,7 @@ impl DiskRing {
                 if !notified {
                     notify_on_tail(&mut notified, &mut self.sq);
                 }
-                yield_now().await;
+                process_cqe(pop_cqe(&mut self.cq, &self.pipe).await?, &mut pending);
             };
 
             prepare(&chunk, &mut buf);
@@ -240,7 +240,7 @@ impl DiskRing {
                         if !notified {
                             notify_on_tail(&mut notified, &mut self.sq);
                         }
-                        yield_now().await
+                        process_cqe(pop_cqe(&mut self.cq, &self.pipe).await?, &mut pending);
                     }
                     Err(RingPushError::Broken(_)) => return Err(Error::new(EIO)),
                 }
@@ -255,11 +255,7 @@ impl DiskRing {
         }
 
         while !pending.is_empty() {
-            match self.cq.try_pop() {
-                Ok(cqe) => process_cqe(cqe, &mut pending),
-                Err(RingPopError::Empty) => yield_now().await,
-                Err(_) => return Err(Error::new(EIO)),
-            }
+            process_cqe(pop_cqe(&mut self.cq, &self.pipe).await?, &mut pending);
         }
 
         Ok(total_processed)
@@ -273,12 +269,15 @@ fn deadline_from_now() -> Option<TimeSpec> {
     Some(ts)
 }
 
-fn pop_cqe(cq: &mut BlockingConsumer<DiskOpCqe>, pipe: &Pipe) -> Result<DiskOpCqe> {
+async fn pop_cqe(cq: &mut BlockingConsumer<DiskOpCqe>, pipe: &Pipe) -> Result<DiskOpCqe> {
     loop {
         match cq.pop(deadline_from_now().as_ref()) {
             Ok(cqe) => return Ok(cqe),
             // TODO: consider to always notify_on_tail ahead to avoid race condition from is_wait_head?
-            Err(RingPopError::Empty) => pipe.notify_on_tail(),
+            Err(RingPopError::Empty) => {
+                pipe.notify_on_tail();
+                yield_now().await;
+            }
             Err(_) => return Err(Error::new(EIO)),
         }
     }

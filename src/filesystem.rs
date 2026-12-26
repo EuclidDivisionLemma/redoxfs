@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use aes::Aes128;
 use alloc::{collections::VecDeque, sync::Arc, vec};
 use runtime::{Shard, hw::Bitset};

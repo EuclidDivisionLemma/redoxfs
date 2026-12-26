@@ -11,7 +11,6 @@ mod runner;
 
 use std::{
     cell::Cell,
-    collections::HashMap,
     ops::{Deref, DerefMut},
     sync::{
         OnceLock,
