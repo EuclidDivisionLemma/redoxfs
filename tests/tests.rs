@@ -2,7 +2,7 @@ use core::panic::AssertUnwindSafe;
 use redoxfs::{DirEntry, DiskMemory, DiskSparse, FileSystem, Node, TreePtr, unmount_path};
 use runtime::SINGLE_THREADED;
 
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::catch_unwind;
 use std::path::Path;
 use std::process::Command;

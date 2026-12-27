@@ -10,9 +10,9 @@ use runtime::{
     NUM_SHARDS, ONGOING_TRANSACTIONS, Runtime, SINGLE_THREADED, Shard, Sharded, THREAD_ID,
     THREADS_READY,
 };
-use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::{io, sync::Condvar};
 use syscall::{EAGAIN, Result};
 
 use crate::{Allocator, Disk, FileSystem, IS_UMT, allocator::get_unuseable_count};
@@ -27,7 +27,13 @@ pub static ALL_THREADS_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 pub static SCHEME_REQUEST_QUEUE: ConcurrentQueue<Request> = ConcurrentQueue::unbounded();
 pub static SCHEME_RESPONSE_QUEUE: ConcurrentQueue<Response> = ConcurrentQueue::unbounded();
 
-fn thread_main<D: Disk + Send + 'static>(mut scheme: FileScheme<D>, thread_id: usize) {
+static REQUEST_AVAILABLE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+fn thread_main<D: Disk + Send + 'static>(
+    mut scheme: FileScheme<D>,
+    thread_id: usize,
+    condvar: Arc<Condvar>,
+) {
     THREAD_ID.with(|e| e.set(thread_id));
     log::trace!("Thread {} starting", THREAD_ID.get());
 
@@ -40,7 +46,12 @@ fn thread_main<D: Disk + Send + 'static>(mut scheme: FileScheme<D>, thread_id: u
                 Ok(v) => v,
                 Err(concurrent_queue::PopError::Closed) => break,
                 Err(concurrent_queue::PopError::Empty) => {
-                    yield_now().await;
+                    let mut request_available = REQUEST_AVAILABLE.lock().expect("Poison");
+                    while !*request_available {
+                        request_available =
+                            condvar.wait(request_available).expect("Failed to wait");
+                    }
+                    *request_available = false;
                     continue;
                 }
             };
@@ -95,6 +106,7 @@ async fn handle<D: Disk + Send + 'static>(
     mut shutdown: impl FnMut(),
     socket: &Socket,
     allocator: Arc<async_lock::Mutex<Allocator>>,
+    condvar: Arc<Condvar>,
 ) -> Result<()> {
     let mut shutdown = async || -> Result<()> {
         while IS_UMT.load(Ordering::Relaxed) == 0 {
@@ -106,24 +118,34 @@ async fn handle<D: Disk + Send + 'static>(
     };
 
     let put_requests = async || -> Result<()> {
-        while IS_UMT.load(Ordering::Relaxed) == 0 {
-            match socket.next_request(SignalBehavior::Restart) {
-                Ok(Some(req)) => {
-                    log::trace!("Found request {:?}", req);
+        let mut requests = Vec::with_capacity(*NUM_SHARDS.get().unwrap());
 
-                    if get_unuseable_count() >= 250000 {
-                        while ONGOING_TRANSACTIONS.load(Ordering::Relaxed) != 0 {
-                            yield_now().await;
-                        }
-                        let mut allocator = allocator.lock().await;
-                        allocator.recyle();
-                    }
-                    SCHEME_REQUEST_QUEUE.push(req).unwrap();
+        while IS_UMT.load(Ordering::Relaxed) == 0 {
+            if get_unuseable_count() >= 250000 {
+                while ONGOING_TRANSACTIONS.load(Ordering::Relaxed) != 0 {
+                    yield_now().await;
                 }
-                Ok(None) => unreachable!(),
-                Err(e) if e.errno == EAGAIN => (),
-                Err(e) => Err(e)?,
-            };
+                let mut allocator = allocator.lock().await;
+                allocator.recyle();
+            }
+
+            match socket.read_requests(&mut requests, SignalBehavior::Restart) {
+                Ok(_) => (),
+                Err(e) if e.errno == EAGAIN => {
+                    yield_now().await;
+                    continue;
+                }
+                Err(e) => Err(e).unwrap(),
+            }
+            for request in core::mem::replace(
+                &mut requests,
+                Vec::with_capacity(*NUM_SHARDS.get().unwrap()),
+            ) {
+                let mut available = REQUEST_AVAILABLE.lock().expect("Poison");
+                SCHEME_REQUEST_QUEUE.push(request).map_err(|_| ()).unwrap();
+                *available = true;
+                condvar.notify_one();
+            }
             yield_now().await;
         }
         // wait for workers to consume pending requests
@@ -183,12 +205,12 @@ where
     THREAD_ID.set(usize::MAX);
     let hw_info = runtime::hw::init();
 
-    if hw_info.cpuset().entries().count() < 3 {
-        log::error!("RedoxFS needs at least 3 CPUs to work");
+    if hw_info.cpuset().entries().count() < 2 {
+        log::error!("RedoxFS needs at least 2 CPUs to work");
         std::process::exit(-1);
     }
     // leave one cpu for this thread and another CPU for all other processes
-    let num_shards = hw_info.cpuset().entries().count() - 2;
+    let num_shards = hw_info.cpuset().entries().count() - 1;
 
     if num_shards == 1 {
         SINGLE_THREADED.store(true, Ordering::Relaxed);
@@ -220,7 +242,13 @@ where
     let res = callback(Path::new(&mounted_path));
     runtime.start_threads(thread_main);
     THREADS_READY.store(true, Ordering::SeqCst);
-    futures_lite::future::block_on(handle::<D>(|| runtime.end_threads(), &socket, allocator))?;
+    let condvar = runtime.condvar.clone();
+    futures_lite::future::block_on(handle::<D>(
+        || runtime.end_threads(),
+        &socket,
+        allocator,
+        condvar,
+    ))?;
 
     // Cleanup on unmount
     futures_lite::future::block_on(scheme.fs.cleanup())?;

@@ -1,11 +1,10 @@
-use std::sync::Arc;
+use std::sync::{Arc, Condvar};
 
 use concurrent_queue::ConcurrentQueue;
 
 use crate::{
     NUM_SHARDS,
     hw::{Bitset, HwInfo},
-    sched_setaffinity,
 };
 
 pub struct ThreadPool {
@@ -16,11 +15,11 @@ pub struct ThreadPool {
 impl ThreadPool {
     pub fn spawn_on_each<T: Send + 'static>(
         &mut self,
-        f: fn(T, usize),
+        f: fn(T, usize, Arc<Condvar>),
         shards: &mut Vec<Option<T>>,
         thread_id: &mut usize,
+        condvar: &Arc<Condvar>,
     ) {
-        let num_cpus = self.cpuset.entries().count();
         for cpu_id in self.cpuset.entries() {
             let current = *thread_id;
             if current >= *NUM_SHARDS.get().unwrap() {
@@ -28,6 +27,7 @@ impl ThreadPool {
             }
             *thread_id += 1;
             let shard = shards[current].take().unwrap();
+            let this_condvar = condvar.clone();
             self.threads.push((
                 current,
                 cpu_id,
@@ -35,10 +35,12 @@ impl ThreadPool {
                     std::thread::Builder::new()
                         .stack_size(4194304) // set 4 MiB stack size (3 MiB works, while 2MiB crashes)
                         .spawn(move || {
+                            // todo: pinning (i.e setting affinity) causes boot to hang:
+                            //
                             // let mut bitset = Bitset::empty(num_cpus);
                             // bitset.set(cpu_id);
                             // sched_setaffinity(&bitset).unwrap();
-                            f(shard, current)
+                            f(shard, current, this_condvar)
                         })
                         .expect(
                             &format!(
@@ -57,6 +59,7 @@ pub struct Runtime<T> {
     hw_info: HwInfo,
     thread_pool: Vec<(usize, ThreadPool)>, // (numa node id, threadpool)
     shards: Vec<Option<T>>,
+    pub condvar: Arc<Condvar>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +132,7 @@ impl<T: Send + 'static> Runtime<T> {
             hw_info,
             thread_pool,
             shards: Vec::new(),
+            condvar: Arc::new(Condvar::new()),
         }
     }
 
@@ -138,10 +142,10 @@ impl<T: Send + 'static> Runtime<T> {
 
     /// Starts worker threads and pins each of them to a single CPU. The thread then starts with the
     /// passed function.
-    pub fn start_threads(&mut self, f: fn(T, usize)) {
+    pub fn start_threads(&mut self, f: fn(T, usize, Arc<Condvar>)) {
         let mut thread_id = 0;
         self.thread_pool.iter_mut().for_each(|(_, thread_pool)| {
-            thread_pool.spawn_on_each(f, &mut self.shards, &mut thread_id);
+            thread_pool.spawn_on_each(f, &mut self.shards, &mut thread_id, &self.condvar);
         });
     }
 
