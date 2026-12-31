@@ -28,6 +28,7 @@ pub struct FileSystem<D: Disk> {
     // todo: use a lock-free concurrent map
     pub node_usages: Arc<scc::HashMap<u32, u64>>,
     disk_size: u64,
+    pub(crate) dir_protect: Arc<scc::HashSet<(usize, usize, usize, usize)>>,
 }
 
 impl<D: Disk> FileSystem<D> {
@@ -101,6 +102,7 @@ impl<D: Disk> FileSystem<D> {
                 compress_cache: compress_cache(),
                 node_usages: Arc::new(scc::HashMap::new()),
                 disk_size: size,
+                dir_protect: Arc::new(scc::HashSet::new()),
             };
 
             unsafe { fs.reset_allocator().await? };
@@ -135,6 +137,7 @@ impl<D: Disk> FileSystem<D> {
             compress_cache: self.compress_cache.clone(),
             node_usages: self.node_usages.clone(),
             disk_size: self.disk_size.clone(),
+            dir_protect: self.dir_protect.clone(),
         }
     }
 
@@ -202,6 +205,7 @@ impl<D: Disk> FileSystem<D> {
             compress_cache: compress_cache(),
             node_usages: Arc::new(scc::HashMap::new()),
             disk_size: size,
+            dir_protect: Arc::new(scc::HashSet::new()),
         };
 
         // Write header generation zero
@@ -276,10 +280,15 @@ impl<D: Disk> FileSystem<D> {
         f: F,
     ) -> Result<T> {
         let mut tx = Transaction::new(self).await;
-        let t = f(&mut tx).await?;
+        let res = (async || -> Result<T> {
+            let t = f(&mut tx).await?;
+            tx.commit(false).await?;
+            Ok(t)
+        })()
+        .await;
+        tx.end_transaction().await;
 
-        tx.commit(false).await?;
-        Ok(t)
+        Ok(res?)
     }
 
     /// Unsafe as it can corrupt the filesystem
@@ -375,6 +384,7 @@ impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
             compress_cache: Vec::new(),
             node_usages: self.fs.node_usages.clone(),
             disk_size: self.fs.disk_size,
+            dir_protect: self.fs.dir_protect.clone(),
         })
     }
 }

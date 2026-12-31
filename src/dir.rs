@@ -1,3 +1,4 @@
+use alloc::fmt::Debug;
 use core::{mem, ops, slice, str};
 
 use crate::{BLOCK_SIZE, BlockLevel, BlockTrait, DIR_ENTRY_MAX_LENGTH, Node, TreePtr};
@@ -7,6 +8,15 @@ use crate::{BLOCK_SIZE, BlockLevel, BlockTrait, DIR_ENTRY_MAX_LENGTH, Node, Tree
 pub struct DirEntry {
     node_ptr: TreePtr<Node>,
     name: [u8; DIR_ENTRY_MAX_LENGTH],
+}
+
+impl Debug for DirEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DirEntry")
+            .field("node_ptr", &self.node_ptr.id())
+            .field("name", &self.name().unwrap_or("��������"))
+            .finish()
+    }
 }
 
 impl DirEntry {

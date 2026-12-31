@@ -9,6 +9,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 use runtime::{ONGOING_TRANSACTIONS, SINGLE_THREADED, THREADS_READY, hw::Bitset};
+use smol::future::yield_now;
 use syscall::error::{
     EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ERANGE, Error, Result,
 };
@@ -71,7 +72,7 @@ impl AllocCtx for TreeData<Node> {
 }
 
 pub struct Transaction<'a, D: Disk> {
-    fs: &'a mut FileSystem<D>,
+    pub fs: &'a mut FileSystem<D>,
     //TODO: make private
     pub header: Header,
     //TODO: make private
@@ -80,11 +81,22 @@ pub struct Transaction<'a, D: Disk> {
     pub allocator: Arc<async_lock::Mutex<Allocator>>,
     allocator_log: VecDeque<AllocEntry>,
     deallocate: Vec<BlockAddr>,
-    pub(crate) write_cache: BTreeMap<BlockAddr, WriteCacheElementType>,
+    pub write_cache: BTreeMap<BlockAddr, WriteCacheElementType>,
+
+    /// Time when this transaction started.
     started: std::time::Instant,
+
     /// Whether or not this transaction incremented [`TREE_INSERTIONS`].
     /// Every transaction can increment it at most once.
     pub skip_incremented: bool,
+
+    /// The set of all directory nodes for which __any__ of the running transactions have
+    /// exclusive access to add or remove entries (files/directories).
+    pub(crate) node_protect: Arc<scc::HashSet<(usize, usize, usize, usize)>>,
+
+    /// A list of all directory nodes for which __this__ transaction has exclusive access
+    /// to add or remove entries (files/directories).
+    pub(crate) protected: Vec<TreePtr<Node>>,
 }
 
 impl<'a, D: Disk> Transaction<'a, D> {
@@ -92,6 +104,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         ONGOING_TRANSACTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let header = *fs.header.read().await;
         let allocator = fs.allocator.clone();
+        let dir_protect = fs.dir_protect.clone();
         Self {
             fs,
             header,
@@ -102,34 +115,35 @@ impl<'a, D: Disk> Transaction<'a, D> {
             write_cache: BTreeMap::new(),
             skip_incremented: false,
             started: std::time::Instant::now(),
+            node_protect: dir_protect,
+            protected: Vec::new(),
         }
     }
 
-    pub async fn commit(mut self, squash: bool) -> Result<()> {
+    pub async fn commit(&mut self, squash: bool) -> Result<()> {
         let mut cowshot = GLOBAL_TRANSACTION_LOCK.lock().await;
 
-        // change the alloc ptr to the latest one.
-        // this is important because the previous transaction may have changed the `alloc` ptr,
-        // deallocating the block. Since the allocator is arc-shared between all transactions,
-        // the present transaction may have re-used the same block for its own use.
-        // So reading the stale alloc ptr may cause an incorrect hash error.
-
-        // that is if the file system is not being created
-        if THREADS_READY.load(core::sync::atomic::Ordering::Acquire)
-            && !SINGLE_THREADED.load(core::sync::atomic::Ordering::Acquire)
-        {
-            self.header.alloc = self.fs.header.read().await.alloc;
+        if self.sync_inner(squash, &mut cowshot).await? {
+            let mut header = self.fs.header.write().await;
+            *header = self.header;
         }
-
-        self.sync_inner(squash, &mut cowshot).await?;
-        let mut header = self.fs.header.write().await;
-        *header = self.header;
 
         if self.skip_incremented {
             assert!(TREE_INSERTIONS.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) != 0);
         }
         ONGOING_TRANSACTIONS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    pub async fn end_transaction(mut self) {
+        for protected in self.protected.drain(..) {
+            assert!(
+                self.node_protect
+                    .remove_async(&protected.indexes())
+                    .await
+                    .is_some()
+            );
+        }
     }
 
     //
@@ -324,6 +338,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
         // Make sure alloc is synced
         self.sync_allocator(force_squash).await?;
 
+        if self.write_cache.is_empty() {
+            return Ok(false);
+        }
+
         // Write all items in write cache
 
         if !self.write_cache.is_empty() {
@@ -345,7 +363,6 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     ref mut indices,
                     ref mut data,
                 } => {
-                    let mut should_push = false;
                     if !SINGLE_THREADED.load(core::sync::atomic::Ordering::Relaxed)
                         && cowshot
                             .as_ref()
@@ -353,7 +370,6 @@ impl<'a, D: Disk> Transaction<'a, D> {
                             .unwrap_or(false)
                         && let Some(old_cowshot_data) = cowshot.as_ref().map(|e| e.data(tree_level))
                     {
-                        should_push = true;
                         let treelist = plain::from_mut_bytes::<TreeList<()>>(data)
                             .expect("byte buf tree list");
 
@@ -382,7 +398,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                             });
                     }
 
-                    if should_push {
+                    if cowshot.is_some() {
                         if let Some(v) = upd.get_mut(&tree_level) {
                             v.push((
                                 block_addr,
@@ -486,7 +502,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         self.fs.write_header(generation, self.header).await?;
 
         self.header_changed = false;
-        if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) && num_cow_levels == 4 {
+        if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) {
             new_cowshot.time = Some(std::time::Instant::now());
             *cowshot = Some(new_cowshot);
         };
@@ -1171,6 +1187,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         ctime: u64,
         ctime_nsec: u32,
     ) -> Result<TreeData<Node>> {
+        self.node_protect(parent_ptr).await;
         self.check_name(&parent_ptr, name).await?;
 
         unsafe {
@@ -1405,6 +1422,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         name: &str,
         mode: u16,
     ) -> Result<Option<u32>> {
+        self.node_protect(parent_ptr).await;
         #[cfg(feature = "log")]
         log::debug!(
             "REMOVE_NODE: name: {}, mode: {:x}, parent_ptr: {:?}",
@@ -1786,6 +1804,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
         new_parent_ptr: TreePtr<Node>,
         new_name: &str,
     ) -> Result<()> {
+        self.node_protect(orig_parent_ptr).await;
+        self.node_protect(new_parent_ptr).await;
+
         let orig = self.find_node(orig_parent_ptr, orig_name).await?;
 
         // TODO: only allow ENOENT as an error?
@@ -1827,6 +1848,8 @@ impl<'a, D: Disk> Transaction<'a, D> {
         new_parent_ptr: TreePtr<Node>,
         new_name: &str,
     ) -> Result<()> {
+        self.node_protect(orig_parent_ptr).await;
+        self.node_protect(new_parent_ptr).await;
         let orig = self.find_node(orig_parent_ptr, orig_name).await?;
 
         // The target shouldn't exist.
@@ -2427,5 +2450,40 @@ impl<'a, D: Disk> Transaction<'a, D> {
         }
 
         Ok(buf.len())
+    }
+
+    /// If node is directory: Prevents other transactions from creating or removing entries from this
+    /// directory or removing/renaming/moving this directory.
+    ///
+    /// If node is file: Prevents other transactions from removing/renaming/moving this file.
+    pub async fn node_protect(&mut self, tree_ptr: TreePtr<Node>) {
+        if SINGLE_THREADED.load(core::sync::atomic::Ordering::Relaxed)
+            || self
+                .protected
+                .iter()
+                .find(|e| e.indexes() == tree_ptr.indexes())
+                .is_some()
+        {
+            return;
+        }
+        while self
+            .node_protect
+            .insert_async(tree_ptr.indexes())
+            .await
+            .is_err()
+        {
+            yield_now().await;
+        }
+
+        // It is necessary to perform this updation because, in the time between when this transaction
+        // started and when this function is entered, another transaction may have
+        // created/removed a node and __committed__. Cowshot only helps us in keeping the tree blocks
+        // up to date and not the node blocks. By starting from an older tree root, we might end up creating
+        // this node inside an older version of the node pointed to by `parent_ptr`, thereby losing any
+        // changes made by other transactions.
+        self.header = *self.fs.header.read().await;
+
+        // push it into the vector so that they can be removed at the end when committing
+        self.protected.push(tree_ptr);
     }
 }

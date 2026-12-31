@@ -474,6 +474,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             .map_err(|_| ())
             .expect("Key cannot exist when opening");
         tx.commit(false).await?;
+        tx.end_transaction().await;
         Ok(OpenResult::ThisScheme {
             number: id,
             flags: NewFdFlags::POSITIONED,
