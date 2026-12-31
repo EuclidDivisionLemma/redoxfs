@@ -1,3 +1,5 @@
+#[allow(unused)]
+use crate::header::Header;
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::{fmt, mem, ops, slice, sync::atomic::AtomicUsize};
 use endian_num::Le;
@@ -11,6 +13,9 @@ pub const RELEASE_LIST_ENTRIES: usize = (BLOCK_SIZE as usize
     - mem::size_of::<BlockPtr<ReleaseList>>())
     / mem::size_of::<TreePtr<Node>>();
 
+/// The number of unuseable blocks (of size [`BLOCK_SIZE`]) present in [`Allocator::unuseable`].
+/// This is a seperate static mainly to avoid acquiring the lock on the allocator
+/// to check the unuseable size each time.
 static ALLOC_UNUSEABLE: AtomicUsize = AtomicUsize::new(0);
 
 /// The RedoxFS block allocator. This struct manages all "data" blocks in RedoxFS
@@ -39,7 +44,10 @@ pub struct Allocator {
     ///
     /// Each inner array contains a list of free block indices,
     levels: Vec<BTreeSet<u64>>,
-    unusable: Vec<BlockAddr>,
+
+    /// Every time a transaction deallocates, the blocks are added to this `Vec`. This means that
+    /// other transactions cannot reuse those blocks.
+    unuseable: Vec<BlockAddr>,
 }
 
 impl Allocator {
@@ -55,7 +63,7 @@ impl Allocator {
             free += self.levels[level].len() as u64 * level_size;
         }
         free += self
-            .unusable
+            .unuseable
             .iter()
             .map(|e| e.level().blocks::<u64>())
             .sum::<u64>();
@@ -149,7 +157,7 @@ impl Allocator {
             &mut self.levels
         } else {
             ALLOC_UNUSEABLE.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-            self.unusable.push(addr);
+            self.unuseable.push(addr);
             return;
         };
         // When we deallocate, we check if block we're deallocating has a free sibling.
@@ -201,7 +209,7 @@ impl Allocator {
     }
 
     pub fn recyle(&mut self) {
-        let old = core::mem::take(&mut self.unusable);
+        let old = core::mem::take(&mut self.unuseable);
         old.into_iter().for_each(|e| self.deallocate_inner(e, true));
     }
 }

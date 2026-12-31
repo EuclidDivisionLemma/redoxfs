@@ -50,9 +50,17 @@ thread_local! {
     pub static THREAD_ID: Cell<usize> = Cell::new(usize::MAX);
 }
 
+/// The number of worker threads. This is the number of threads that handle scheme requests.
 pub static NUM_WORKERS: OnceLock<usize> = OnceLock::new();
 
+/// This static is set to `true` once all the worker threads have started running.
 pub static THREADS_READY: AtomicBool = AtomicBool::new(false);
 
+/// This must set to `true` if and only if there's a single thread handling a single request
+/// at a time, moving to others only after the former finishes. Crucially, this means that even when
+/// using only a single worker thread, multiple async tasks must not be spawned.
 pub static NO_PREEMPTION: OnceLock<bool> = OnceLock::new();
+
+/// When a new transaction is created, this counter is incremented. After a transaction commits,
+/// this is decremented. This is used to wait for all ongoing transactions to complete.
 pub static ONGOING_TRANSACTIONS: AtomicU64 = AtomicU64::new(0);

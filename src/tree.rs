@@ -15,11 +15,6 @@ pub const TREE_LIST_ENTRIES: usize = (1 << TREE_LIST_SHIFT) - 2;
 ///
 /// This counter is used to prevent multiple transactions running on different threads from using the
 /// same empty slot while inserting into the tree.
-///
-/// Eg. There are 4 free slots: F1, F2, F3 and F4. T1 and T2 are two transactions, with the former starting
-/// first and both trying to insert into the tree and running on two threads simultaneously on different
-/// cores. T1 chooses F1 for insertion and increments the counter to 1. So T2 skips one free slot and
-/// chooses F2. T1 and T2 later commit in order and neither of the insertions are lost.
 pub static TREE_INSERTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// A tree with 4 levels
@@ -297,6 +292,11 @@ mod tests {
     }
 }
 
+/// Refers to a tree node at an arbitrary level. This is unlike [`TreePtr`] which points only to
+/// leaf nodes.
+///
+/// The tree node at level-1 whose level-3 and level-2 indices are 123 and 89 respectively
+/// is represented by `TreeDataPosition::L1(123, 89)`.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum TreeDataPosition {
     L3,
