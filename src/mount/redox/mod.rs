@@ -36,10 +36,8 @@ fn thread_main<D: Disk + Send + 'static>(
 ) {
     THREAD_ID.with(|e| e.set(thread_id));
     log::trace!("Thread {} starting", THREAD_ID.get());
+    let scheme_state = scheme.state.clone();
 
-    // normally this isn't okay. but since none of the current scheme calls make use of `SchemeState`,
-    // it should be fine.
-    let mut scheme_state = SchemeState::new();
     let handle_tasks = async {
         loop {
             let request = match SCHEME_REQUEST_QUEUE.pop() {
@@ -57,7 +55,7 @@ fn thread_main<D: Disk + Send + 'static>(
             };
             log::trace!("Thread {} found: {:?}", THREAD_ID.get(), request);
             let response = match request.kind() {
-                RequestKind::Call(call) => call.handle_async(&mut scheme, &mut scheme_state).await,
+                RequestKind::Call(call) => call.handle_async(&mut scheme, &scheme_state).await,
                 RequestKind::SendFd(send_fd_request) => {
                     let result = scheme.on_sendfd(&send_fd_request).await;
                     Response::new(result, send_fd_request)
@@ -74,7 +72,7 @@ fn thread_main<D: Disk + Send + 'static>(
                         log::warn!("RequestKind::OnDetach with invalid `id`");
                         continue;
                     };
-                    scheme_state.on_detach(id, inode, pid);
+                    scheme_state.on_detach_async(id, inode, pid).await;
                     continue;
                 }
                 _ => {

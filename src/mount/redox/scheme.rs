@@ -15,6 +15,7 @@ use redox_path::RedoxScheme;
 use redox_path::RedoxStr;
 use redox_scheme::Socket;
 use redox_scheme::scheme::SchemeAsync;
+use redox_scheme::scheme::SchemeState;
 use redox_scheme::{CallerCtx, OpenResult, SendFdRequest};
 use runtime::Sharded;
 use smallvec::SmallVec;
@@ -100,6 +101,7 @@ pub struct FileScheme<'sock, D: Disk + Send + 'static> {
     proc_creds_capability: Fd,
     handles: Arc<scc::HashMap<usize, Handle<D>>>,
     socket: Arc<Socket>,
+    pub(crate) state: Arc<SchemeState>,
 }
 
 impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
@@ -125,6 +127,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
                 )?
             },
             socket,
+            state: Arc::new(SchemeState::new()),
         })
     }
 
@@ -138,6 +141,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             fmap: self.fmap.clone(),
             other_scheme_fd_map: Default::default(),
             socket: self.socket.clone(),
+            state: self.state.clone(),
         }
     }
 
