@@ -1,6 +1,6 @@
 use aes::Aes128;
 use alloc::{collections::VecDeque, sync::Arc, vec};
-use runtime::{Shard, hw::Bitset};
+use runtime::hw::Bitset;
 use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::Xts128;
 
@@ -357,45 +357,6 @@ impl<D: Disk> FileSystem<D> {
                 .await?;
         }
         return Ok(());
-    }
-}
-
-pub struct ShardedFileSystemIter<D: Disk> {
-    current: usize,
-    fs: FileSystem<D>,
-    num_shards: usize,
-}
-
-impl<D: Disk> Iterator for ShardedFileSystemIter<D> {
-    type Item = FileSystem<D>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.current == self.num_shards {
-            return None;
-        }
-
-        self.current += 1;
-
-        Some(FileSystem::<D> {
-            disk: self.fs.disk.clone(),
-            block: self.fs.block,
-            header: self.fs.header.clone(),
-            allocator: self.fs.allocator.clone(),
-            compress_cache: Vec::new(),
-            node_usages: self.fs.node_usages.clone(),
-            disk_size: self.fs.disk_size,
-            dir_protect: self.fs.dir_protect.clone(),
-        })
-    }
-}
-
-impl<D: Disk + Send> Shard for FileSystem<D> {
-    fn shards(self, num_shards: usize) -> impl Iterator<Item = Self> {
-        ShardedFileSystemIter {
-            current: 0,
-            fs: self,
-            num_shards,
-        }
     }
 }
 

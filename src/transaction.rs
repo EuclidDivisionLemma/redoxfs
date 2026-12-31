@@ -8,7 +8,7 @@ use core::{
     mem,
     ops::{Deref, DerefMut},
 };
-use runtime::{ONGOING_TRANSACTIONS, SINGLE_THREADED, THREADS_READY, hw::Bitset};
+use runtime::{NO_PREEMPTION, ONGOING_TRANSACTIONS, THREADS_READY, hw::Bitset};
 use smol::future::yield_now;
 use syscall::error::{
     EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ERANGE, Error, Result,
@@ -374,7 +374,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     #[cfg(not(feature = "std"))]
                     let timestamp_order = true;
 
-                    if !SINGLE_THREADED.load(core::sync::atomic::Ordering::Relaxed)
+                    if !NO_PREEMPTION.get().copied().unwrap_or(false)
                         && timestamp_order
                         && let Some(old_cowshot_data) = cowshot.as_ref().map(|e| e.data(tree_level))
                     {
@@ -805,7 +805,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
                 .expect("cannot underflow")
         };
 
-        let old = if SINGLE_THREADED.load(core::sync::atomic::Ordering::Acquire) {
+        let old = if NO_PREEMPTION.get().copied().unwrap_or(false) {
             0
         } else {
             old
@@ -2468,7 +2468,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
     ///
     /// If node is file: Prevents other transactions from removing/renaming/moving this file.
     pub async fn node_protect(&mut self, tree_ptr: TreePtr<Node>) {
-        if SINGLE_THREADED.load(core::sync::atomic::Ordering::Relaxed)
+        if NO_PREEMPTION.get().copied().unwrap_or(false)
             || self
                 .protected
                 .iter()

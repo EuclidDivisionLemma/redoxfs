@@ -1,6 +1,6 @@
 use core::panic::AssertUnwindSafe;
 use redoxfs::{DirEntry, DiskMemory, DiskSparse, FileSystem, Node, TreePtr, unmount_path};
-use runtime::SINGLE_THREADED;
+use runtime::NO_PREEMPTION;
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::catch_unwind;
@@ -38,7 +38,7 @@ async fn with_mounted<T, F>(callback: F) -> T
 where
     F: AsyncFnOnce(&Path) -> T + std::panic::UnwindSafe,
 {
-    SINGLE_THREADED.store(true, std::sync::atomic::Ordering::Release);
+    let _ = NO_PREEMPTION.set(true);
     let mount_path_o = format!("image{}", IMAGE_SEQ.fetch_add(1, Relaxed));
     let mount_path = mount_path_o.clone();
 

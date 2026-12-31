@@ -17,7 +17,6 @@ use redox_scheme::Socket;
 use redox_scheme::scheme::SchemeAsync;
 use redox_scheme::scheme::SchemeState;
 use redox_scheme::{CallerCtx, OpenResult, SendFdRequest};
-use runtime::Sharded;
 use smallvec::SmallVec;
 use syscall::FobtainFdFlags;
 use syscall::MunmapFlags;
@@ -92,7 +91,7 @@ impl<D: Disk + Send + 'static> Handle<D> {
 pub struct FileScheme<'sock, D: Disk + Send + 'static> {
     scheme_name: RedoxScheme<'sock>,
     mounted_path: String,
-    pub(crate) fs: Sharded<FileSystem<D>>,
+    pub(crate) fs: FileSystem<D>,
     fmap: Arc<super::resource::Fmaps>,
 
     // Map of file id to other scheme's file descriptor.
@@ -108,7 +107,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
     pub fn new(
         scheme_name: String,
         mounted_path: String,
-        fs: Sharded<FileSystem<D>>,
+        fs: FileSystem<D>,
         socket: Arc<Socket>,
     ) -> Result<FileScheme<'sock, D>> {
         Ok(FileScheme {
@@ -131,7 +130,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
         })
     }
 
-    pub fn new_additional(&self, fs: Sharded<FileSystem<D>>) -> Self {
+    pub fn new_additional(&self, fs: FileSystem<D>) -> Self {
         Self {
             scheme_name: self.scheme_name.clone(),
             mounted_path: self.mounted_path.clone(),

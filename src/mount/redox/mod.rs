@@ -2,13 +2,9 @@ use alloc::sync::Arc;
 use concurrent_queue::ConcurrentQueue;
 use core::sync::atomic::AtomicBool;
 use futures_lite::future::yield_now;
-use redox_scheme::{
-    Request, RequestKind, Response, SignalBehavior, Socket,
-    scheme::{SchemeAsync, SchemeState},
-};
+use redox_scheme::{Request, RequestKind, Response, SignalBehavior, Socket, scheme::SchemeAsync};
 use runtime::{
-    NUM_SHARDS, ONGOING_TRANSACTIONS, Runtime, SINGLE_THREADED, Shard, Sharded, THREAD_ID,
-    THREADS_READY,
+    NO_PREEMPTION, NUM_WORKERS, ONGOING_TRANSACTIONS, Runtime, THREAD_ID, THREADS_READY,
 };
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -116,7 +112,7 @@ async fn handle<D: Disk + Send + 'static>(
     };
 
     let put_requests = async || -> Result<()> {
-        let mut requests = Vec::with_capacity(*NUM_SHARDS.get().unwrap());
+        let mut requests = Vec::with_capacity(*NUM_WORKERS.get().unwrap());
 
         while IS_UMT.load(Ordering::Relaxed) == 0 {
             if get_unuseable_count() >= 250000 {
@@ -137,7 +133,7 @@ async fn handle<D: Disk + Send + 'static>(
             }
             for request in core::mem::replace(
                 &mut requests,
-                Vec::with_capacity(*NUM_SHARDS.get().unwrap()),
+                Vec::with_capacity(*NUM_WORKERS.get().unwrap()),
             ) {
                 let mut available = REQUEST_AVAILABLE.lock().expect("Poison");
                 SCHEME_REQUEST_QUEUE.push(request).map_err(|_| ()).unwrap();
@@ -203,17 +199,16 @@ where
     THREAD_ID.set(usize::MAX);
     let hw_info = runtime::hw::init();
 
-    if hw_info.cpuset().entries().count() < 2 {
-        log::error!("RedoxFS needs at least 2 CPUs to work");
-        std::process::exit(-1);
-    }
-    // leave one cpu for this thread and another CPU for all other processes
-    let num_shards = hw_info.cpuset().entries().count() - 1;
+    // todo: make this thread handle some requests, delegating them to workers,
+    // only if this thread isn't able to handle them.
+    //
+    // this currently requires a larger stack than what the this thread has by default
+    let num_workers = (hw_info.cpuset().entries().count() - 1).max(1);
 
-    if num_shards == 1 {
-        SINGLE_THREADED.store(true, Ordering::Relaxed);
+    if num_workers == 1 {
+        NO_PREEMPTION.set(true).expect("first time set");
     }
-    NUM_SHARDS.set(num_shards).unwrap();
+    NUM_WORKERS.set(num_workers).unwrap();
 
     let mut runtime = Runtime::<FileScheme<D>>::new(hw_info);
 
@@ -223,14 +218,14 @@ where
     let scheme_name = format!("{}", mountpoint.display());
     let mounted_path = format!("/scheme/{}", mountpoint.display());
 
-    let master_fs = Sharded::new(filesystem.clone());
+    let master_fs = filesystem.clone();
     let allocator = master_fs.allocator.clone();
 
-    let mut shards = filesystem.shards(num_shards).map(|e| Sharded::new(e));
+    let mut fses = (0..num_workers).map(|_| filesystem.clone());
 
     let mut scheme = FileScheme::new(scheme_name, mounted_path.clone(), master_fs, socket.clone())?;
-    let shards = shards.map(|e| scheme.new_additional(e)).collect::<Vec<_>>();
-    runtime.set_shards(shards);
+    let fses = fses.map(|e| scheme.new_additional(e)).collect::<Vec<_>>();
+    runtime.set_worker_data(fses);
 
     redox_scheme::scheme::register_async_scheme(
         &socket,

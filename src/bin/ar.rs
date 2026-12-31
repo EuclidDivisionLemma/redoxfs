@@ -4,13 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
 use redoxfs::{DiskFile, FileSystem, archive};
-use runtime::SINGLE_THREADED;
+use runtime::NO_PREEMPTION;
 use uuid::Uuid;
 
 #[pollster::main]
 async fn main() {
     env_logger::init();
-    SINGLE_THREADED.store(true, std::sync::atomic::Ordering::Relaxed);
+    NO_PREEMPTION.set(true).unwrap();
 
     let mut args = env::args().skip(1);
 

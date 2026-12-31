@@ -1,4 +1,4 @@
-use runtime::SINGLE_THREADED;
+use runtime::NO_PREEMPTION;
 
 use crate::{
     ALLOC_GC_THRESHOLD, BLOCK_SIZE, BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList,
@@ -18,7 +18,7 @@ where
     T: Send + Sync + 'static,
     F: AsyncFnOnce(FileSystem<DiskSparse>) -> T + Send + Sync + 'static,
 {
-    SINGLE_THREADED.store(true, core::sync::atomic::Ordering::Release);
+    let _ = NO_PREEMPTION.set(true);
     let disk_path = format!("image{}.bin", IMAGE_SEQ.fetch_add(1, Relaxed));
 
     let res = {

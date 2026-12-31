@@ -11,7 +11,6 @@ mod runner;
 
 use std::{
     cell::Cell,
-    ops::{Deref, DerefMut},
     sync::{
         OnceLock,
         atomic::{AtomicBool, AtomicU64},
@@ -41,43 +40,8 @@ pub(crate) fn sched_setaffinity(cpuset: &Bitset) -> Result<()> {
     }
 }
 
-pub trait Shard: Send {
-    fn shards(self, num_shards: usize) -> impl Iterator<Item = Self>;
-}
-
-pub struct Sharded<T: Shard> {
-    inner: T,
-}
-
-impl<T: Shard> Sharded<T> {
-    pub fn new(inner: T) -> Self {
-        Self { inner }
-    }
-    pub fn get(&self) -> &T {
-        &self.inner
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        &mut self.inner
-    }
-}
-
-impl<T: Shard> Deref for Sharded<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        self.get()
-    }
-}
-
-impl<T: Shard> DerefMut for Sharded<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.get_mut()
-    }
-}
-
 pub struct ThreadInfo {
-    pub num_shards: usize,
+    pub num_workers: usize,
     pub start: u64,
     pub end: u64,
 }
@@ -86,11 +50,9 @@ thread_local! {
     pub static THREAD_ID: Cell<usize> = Cell::new(usize::MAX);
 }
 
-pub static NUM_SHARDS: OnceLock<usize> = OnceLock::new();
+pub static NUM_WORKERS: OnceLock<usize> = OnceLock::new();
 
 pub static THREADS_READY: AtomicBool = AtomicBool::new(false);
 
-pub const BLOCK_SIZE: usize = 4096;
-
-pub static SINGLE_THREADED: AtomicBool = AtomicBool::new(false);
+pub static NO_PREEMPTION: OnceLock<bool> = OnceLock::new();
 pub static ONGOING_TRANSACTIONS: AtomicU64 = AtomicU64::new(0);

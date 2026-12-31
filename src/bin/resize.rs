@@ -2,7 +2,7 @@ use std::{env, path::Path, process};
 
 use humansize::{BINARY, DECIMAL, format_size};
 use redoxfs::{BlockAddr, BlockMeta, Disk, DiskFile, FileSystem};
-use runtime::SINGLE_THREADED;
+use runtime::NO_PREEMPTION;
 use uuid::Uuid;
 
 async fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(), String> {
@@ -142,7 +142,7 @@ async fn resize<D: Disk>(fs: &mut FileSystem<D>, size_arg: String) -> Result<(),
 #[pollster::main]
 async fn main() {
     env_logger::init();
-    SINGLE_THREADED.store(true, std::sync::atomic::Ordering::Relaxed);
+    NO_PREEMPTION.set(true).unwrap();
 
     let mut args = env::args().skip(1);
 

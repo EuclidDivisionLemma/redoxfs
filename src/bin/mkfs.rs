@@ -3,7 +3,7 @@ use std::path::Path;
 use std::{env, fs, io, process, time};
 
 use redoxfs::{DiskFile, FileSystem};
-use runtime::SINGLE_THREADED;
+use runtime::NO_PREEMPTION;
 use termion::input::TermRead;
 use uuid::Uuid;
 
@@ -15,7 +15,7 @@ fn usage() -> ! {
 #[pollster::main]
 async fn main() {
     env_logger::init();
-    SINGLE_THREADED.store(true, std::sync::atomic::Ordering::Relaxed);
+    NO_PREEMPTION.set(true).unwrap();
 
     let mut encrypt = false;
     let mut disk_path_opt = None;

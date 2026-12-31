@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar};
 use concurrent_queue::ConcurrentQueue;
 
 use crate::{
-    NUM_SHARDS,
+    NUM_WORKERS,
     hw::{Bitset, HwInfo},
 };
 
@@ -16,17 +16,17 @@ impl ThreadPool {
     pub fn spawn_on_each<T: Send + 'static>(
         &mut self,
         f: fn(T, usize, Arc<Condvar>),
-        shards: &mut Vec<Option<T>>,
+        worker_data: &mut Vec<Option<T>>,
         thread_id: &mut usize,
         condvar: &Arc<Condvar>,
     ) {
         for cpu_id in self.cpuset.entries() {
             let current = *thread_id;
-            if current >= *NUM_SHARDS.get().unwrap() {
+            if current >= *NUM_WORKERS.get().unwrap() {
                 return;
             }
             *thread_id += 1;
-            let shard = shards[current].take().unwrap();
+            let data = worker_data[current].take().unwrap();
             let this_condvar = condvar.clone();
             self.threads.push((
                 current,
@@ -40,7 +40,7 @@ impl ThreadPool {
                             // let mut bitset = Bitset::empty(num_cpus);
                             // bitset.set(cpu_id);
                             // sched_setaffinity(&bitset).unwrap();
-                            f(shard, current, this_condvar)
+                            f(data, current, this_condvar)
                         })
                         .expect(
                             &format!(
@@ -58,7 +58,7 @@ impl ThreadPool {
 pub struct Runtime<T> {
     hw_info: HwInfo,
     thread_pool: Vec<(usize, ThreadPool)>, // (numa node id, threadpool)
-    shards: Vec<Option<T>>,
+    worker_data: Vec<Option<T>>,
     pub condvar: Arc<Condvar>,
 }
 
@@ -131,13 +131,13 @@ impl<T: Send + 'static> Runtime<T> {
         Runtime {
             hw_info,
             thread_pool,
-            shards: Vec::new(),
+            worker_data: Vec::new(),
             condvar: Arc::new(Condvar::new()),
         }
     }
 
-    pub fn set_shards(&mut self, shards: Vec<T>) {
-        self.shards = shards.into_iter().map(|e| Some(e)).collect();
+    pub fn set_worker_data(&mut self, worker_data: Vec<T>) {
+        self.worker_data = worker_data.into_iter().map(|e| Some(e)).collect();
     }
 
     /// Starts worker threads and pins each of them to a single CPU. The thread then starts with the
@@ -145,7 +145,7 @@ impl<T: Send + 'static> Runtime<T> {
     pub fn start_threads(&mut self, f: fn(T, usize, Arc<Condvar>)) {
         let mut thread_id = 0;
         self.thread_pool.iter_mut().for_each(|(_, thread_pool)| {
-            thread_pool.spawn_on_each(f, &mut self.shards, &mut thread_id, &self.condvar);
+            thread_pool.spawn_on_each(f, &mut self.worker_data, &mut thread_id, &self.condvar);
         });
     }
 
