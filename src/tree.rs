@@ -358,6 +358,7 @@ pub struct CowShot {
     l1: Vec<CowShotData>,
     l2: Vec<CowShotData>,
     l3: Vec<CowShotData>,
+    #[cfg(feature = "std")]
     pub time: Option<Instant>,
 }
 

@@ -84,6 +84,7 @@ pub struct Transaction<'a, D: Disk> {
     pub write_cache: BTreeMap<BlockAddr, WriteCacheElementType>,
 
     /// Time when this transaction started.
+    #[cfg(feature = "std")]
     started: std::time::Instant,
 
     /// Whether or not this transaction incremented [`TREE_INSERTIONS`].
@@ -114,6 +115,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
             deallocate: Vec::new(),
             write_cache: BTreeMap::new(),
             skip_incremented: false,
+            #[cfg(feature = "std")]
             started: std::time::Instant::now(),
             node_protect: dir_protect,
             protected: Vec::new(),
@@ -363,11 +365,17 @@ impl<'a, D: Disk> Transaction<'a, D> {
                     ref mut indices,
                     ref mut data,
                 } => {
+                    #[cfg(feature = "std")]
+                    let timestamp_order = cowshot
+                        .as_ref()
+                        .map(|e| self.started < e.time.expect("Expected time"))
+                        .unwrap_or(false);
+
+                    #[cfg(not(feature = "std"))]
+                    let timestamp_order = true;
+
                     if !SINGLE_THREADED.load(core::sync::atomic::Ordering::Relaxed)
-                        && cowshot
-                            .as_ref()
-                            .map(|e| self.started < e.time.expect("Expected time"))
-                            .unwrap_or(false)
+                        && timestamp_order
                         && let Some(old_cowshot_data) = cowshot.as_ref().map(|e| e.data(tree_level))
                     {
                         let treelist = plain::from_mut_bytes::<TreeList<()>>(data)
@@ -503,7 +511,10 @@ impl<'a, D: Disk> Transaction<'a, D> {
 
         self.header_changed = false;
         if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) {
-            new_cowshot.time = Some(std::time::Instant::now());
+            #[cfg(feature = "std")]
+            {
+                new_cowshot.time = Some(std::time::Instant::now());
+            }
             *cowshot = Some(new_cowshot);
         };
         Ok(true)
