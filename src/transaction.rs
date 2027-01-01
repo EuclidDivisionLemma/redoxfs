@@ -406,29 +406,25 @@ impl<'a, D: Disk> Transaction<'a, D> {
                             });
                     }
 
-                    if cowshot.is_some() {
-                        if let Some(v) = upd.get_mut(&tree_level) {
-                            v.push((
+                    if let Some(v) = upd.get_mut(&tree_level) {
+                        v.push((
+                            block_addr,
+                            core::mem::replace(indices, Bitset::empty(0)),
+                            position,
+                            core::mem::take(data),
+                        ));
+                    } else {
+                        upd.insert(
+                            tree_level,
+                            vec![(
                                 block_addr,
                                 core::mem::replace(indices, Bitset::empty(0)),
                                 position,
                                 core::mem::take(data),
-                            ));
-                        } else {
-                            upd.insert(
-                                tree_level,
-                                vec![(
-                                    block_addr,
-                                    core::mem::replace(indices, Bitset::empty(0)),
-                                    position,
-                                    core::mem::take(data),
-                                )],
-                            );
-                        }
-                        continue;
-                    } else {
-                        core::mem::take(data)
+                            )],
+                        );
                     }
+                    continue;
                 }
             };
             encryption::redoxfs_encrypt(data.as_mut_slice(), block_addr);
@@ -510,7 +506,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         self.fs.write_header(generation, self.header).await?;
 
         self.header_changed = false;
-        if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) {
+        if THREADS_READY.load(core::sync::atomic::Ordering::Acquire) && num_cow_levels != 0 {
             #[cfg(feature = "std")]
             {
                 new_cowshot.time = Some(std::time::Instant::now());
