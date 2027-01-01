@@ -252,7 +252,10 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
 
         let parent_ptr_opt = nodes.last().map(|x| x.0.ptr());
         let handle: Handle<D> = match node_opt {
-            ResolveResult::External(path) => return self.open_external(path, flags).await,
+            ResolveResult::External(path) => {
+                drop(tx);
+                return self.open_external(path, flags).await;
+            }
             ResolveResult::Normal(Some((node, _node_name))) => {
                 if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
                     return Err(Error::new(EEXIST));
@@ -321,9 +324,11 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
                     .await?;
                     return match resolved {
                         ResolveResult::Normal(redox_reference) => {
+                            drop(tx);
                             Box::pin(self.open(redox_reference, flags, ctx)).await
                         }
                         ResolveResult::External(redox_path) => {
+                            drop(tx);
                             self.open_external(redox_path, flags).await
                         }
                     };
@@ -477,7 +482,6 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             .map_err(|_| ())
             .expect("Key cannot exist when opening");
         tx.commit(false).await?;
-        tx.end_transaction().await;
         Ok(OpenResult::ThisScheme {
             number: id,
             flags: NewFdFlags::POSITIONED,

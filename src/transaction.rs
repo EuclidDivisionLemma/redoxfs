@@ -7,6 +7,7 @@ use core::{
     cmp::min,
     mem,
     ops::{Deref, DerefMut},
+    sync::atomic::AtomicBool,
 };
 use runtime::{ONGOING_TRANSACTIONS, SYNCHRONOUS, THREADS_READY, hw::Bitset};
 use smol::future::yield_now;
@@ -91,13 +92,12 @@ pub struct Transaction<'a, D: Disk> {
     /// Every transaction can increment it at most once.
     pub skip_incremented: bool,
 
-    /// The set of all directory nodes for which __any__ of the running transactions have
-    /// exclusive access to add or remove entries (files/directories).
-    pub(crate) node_protect: Arc<scc::HashSet<(usize, usize, usize, usize)>>,
+    /// This prevents multiple transactions from simultaneously performing node modification
+    /// operations like adding entries to a directory, removing files/directories etc.
+    node_protect: Arc<AtomicBool>,
 
-    /// A list of all directory nodes for which __this__ transaction has exclusive access
-    /// to add or remove entries (files/directories).
-    pub(crate) protected: Vec<TreePtr<Node>>,
+    /// This field indicates whether this transaction set the above field to `true`.
+    protected: bool,
 }
 
 impl<'a, D: Disk> Transaction<'a, D> {
@@ -105,7 +105,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         ONGOING_TRANSACTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let header = *fs.header.read().await;
         let allocator = fs.allocator.clone();
-        let dir_protect = fs.dir_protect.clone();
+        let node_protect = fs.node_protect.clone();
         Self {
             fs,
             header,
@@ -117,12 +117,12 @@ impl<'a, D: Disk> Transaction<'a, D> {
             skip_incremented: false,
             #[cfg(feature = "std")]
             started: std::time::Instant::now(),
-            node_protect: dir_protect,
-            protected: Vec::new(),
+            node_protect,
+            protected: false,
         }
     }
 
-    pub async fn commit(&mut self, squash: bool) -> Result<()> {
+    pub async fn commit(mut self, squash: bool) -> Result<()> {
         let mut cowshot = GLOBAL_TRANSACTION_LOCK.lock().await;
 
         if self.sync_inner(squash, &mut cowshot).await? {
@@ -133,19 +133,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         if self.skip_incremented {
             assert!(TREE_INSERTIONS.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) != 0);
         }
-        ONGOING_TRANSACTIONS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         Ok(())
-    }
-
-    pub async fn end_transaction(mut self) {
-        for protected in self.protected.drain(..) {
-            assert!(
-                self.node_protect
-                    .remove_async(&protected.indexes())
-                    .await
-                    .is_some()
-            );
-        }
     }
 
     //
@@ -1194,7 +1182,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         ctime: u64,
         ctime_nsec: u32,
     ) -> Result<TreeData<Node>> {
-        self.node_protect(parent_ptr).await;
+        self.node_protect().await;
         self.check_name(&parent_ptr, name).await?;
 
         unsafe {
@@ -1429,7 +1417,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         name: &str,
         mode: u16,
     ) -> Result<Option<u32>> {
-        self.node_protect(parent_ptr).await;
+        self.node_protect().await;
         #[cfg(feature = "log")]
         log::debug!(
             "REMOVE_NODE: name: {}, mode: {:x}, parent_ptr: {:?}",
@@ -1811,8 +1799,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         new_parent_ptr: TreePtr<Node>,
         new_name: &str,
     ) -> Result<()> {
-        self.node_protect(orig_parent_ptr).await;
-        self.node_protect(new_parent_ptr).await;
+        self.node_protect().await;
 
         let orig = self.find_node(orig_parent_ptr, orig_name).await?;
 
@@ -1855,8 +1842,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
         new_parent_ptr: TreePtr<Node>,
         new_name: &str,
     ) -> Result<()> {
-        self.node_protect(orig_parent_ptr).await;
-        self.node_protect(new_parent_ptr).await;
+        self.node_protect().await;
         let orig = self.find_node(orig_parent_ptr, orig_name).await?;
 
         // The target shouldn't exist.
@@ -2463,21 +2449,14 @@ impl<'a, D: Disk> Transaction<'a, D> {
     /// directory or removing/renaming/moving this directory.
     ///
     /// If node is file: Prevents other transactions from removing/renaming/moving this file.
-    pub async fn node_protect(&mut self, tree_ptr: TreePtr<Node>) {
-        if SYNCHRONOUS.get().copied().unwrap_or(false)
-            || self
-                .protected
-                .iter()
-                .find(|e| e.indexes() == tree_ptr.indexes())
-                .is_some()
-        {
+    pub async fn node_protect(&mut self) {
+        if self.protected || SYNCHRONOUS.get().copied().unwrap_or(false) {
             return;
         }
+
         while self
             .node_protect
-            .insert_async(tree_ptr.indexes())
-            .await
-            .is_err()
+            .swap(true, core::sync::atomic::Ordering::Acquire)
         {
             yield_now().await;
         }
@@ -2491,6 +2470,17 @@ impl<'a, D: Disk> Transaction<'a, D> {
         self.header = *self.fs.header.read().await;
 
         // push it into the vector so that they can be removed at the end when committing
-        self.protected.push(tree_ptr);
+        self.protected = true
+    }
+}
+
+impl<D: Disk> Drop for Transaction<'_, D> {
+    fn drop(&mut self) {
+        ONGOING_TRANSACTIONS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+
+        if self.protected {
+            self.node_protect
+                .store(false, core::sync::atomic::Ordering::Release);
+        }
     }
 }
