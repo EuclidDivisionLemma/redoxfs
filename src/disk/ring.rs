@@ -105,7 +105,7 @@ impl DiskRing {
             CallFlags::empty(),
             &[RingCallVerb::SetFileTable as u64],
         )?;
-        drop(disk_fd);
+        core::mem::forget(disk_fd);
 
         // mmap the shared DMA/shm pool
         let shm_ptr = unsafe {

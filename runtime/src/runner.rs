@@ -63,13 +63,14 @@ pub struct Runtime<T> {
 impl<T: Send + 'static> Runtime<T> {
     pub fn new(hw_info: HwInfo) -> Self {
         let mut thread_pool = Vec::new();
+        let num_cpus = hw_info.cpuset().entries().count();
         let first_cpu = hw_info.cpuset().entries().next().unwrap();
 
         for node_id in hw_info.nodeset().entries() {
             let cpus = hw_info
                 .map()
                 .iter()
-                .filter(|(c, v)| **v == node_id && **c != first_cpu)
+                .filter(|(c, v)| num_cpus == 1 || (**v == node_id && **c != first_cpu))
                 .map(|(k, _)| k);
             let num_cpus = cpus.clone().count();
             let mut cpuset = Bitset::empty(num_cpus);

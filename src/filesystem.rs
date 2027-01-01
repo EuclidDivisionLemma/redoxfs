@@ -21,7 +21,6 @@ fn compress_cache() -> Vec<u8> {
 pub struct FileSystem<D: Disk> {
     //TODO: make private
     pub disk: Arc<async_lock::Mutex<D>>,
-    //TODO: make private
     block: u64,
     //TODO: make private
     pub header: Arc<async_lock::RwLock<Header>>,
@@ -340,6 +339,8 @@ impl<D: Disk> FileSystem<D> {
         Ok(())
     }
 
+    /// The number of reserved __blocks__ that are present before the start
+    /// of the filesystem.
     pub fn reserved_blocks(&self) -> u64 {
         self.block
     }

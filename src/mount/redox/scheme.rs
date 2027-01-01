@@ -97,7 +97,7 @@ pub struct FileScheme<'sock, D: Disk + Send + 'static> {
     // Map of file id to other scheme's file descriptor.
     other_scheme_fd_map: BTreeMap<u32, Fd>,
 
-    proc_creds_capability: Fd,
+    proc_creds_capability: Arc<Fd>,
     handles: Arc<scc::HashMap<usize, Handle<D>>>,
     socket: Arc<Socket>,
     pub(crate) state: Arc<SchemeState>,
@@ -119,11 +119,11 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             fmap: Arc::new(scc::HashMap::new()),
             other_scheme_fd_map: BTreeMap::new(),
             proc_creds_capability: {
-                libredox::Fd::open(
+                Arc::new(libredox::Fd::open(
                     "/scheme/proc/proc-creds-capability",
                     libredox::flag::O_RDONLY,
                     0,
-                )?
+                )?)
             },
             socket,
             state: Arc::new(SchemeState::new()),
@@ -135,7 +135,7 @@ impl<'sock, D: Disk + Send + 'static> FileScheme<'sock, D> {
             scheme_name: self.scheme_name.clone(),
             mounted_path: self.mounted_path.clone(),
             fs,
-            proc_creds_capability: Fd::new(self.proc_creds_capability.raw()),
+            proc_creds_capability: self.proc_creds_capability.clone(),
             handles: self.handles.clone(),
             fmap: self.fmap.clone(),
             other_scheme_fd_map: Default::default(),
@@ -1196,13 +1196,12 @@ impl<'sock, D: Disk + Send + 'static> SchemeAsync for FileScheme<'sock, D> {
             Err(e) => return Err(e),
         }
 
-        let Some(v) = self.handles.get_async(&id).await else {
+        let handle = self.handles.get_async(&id).await.ok_or(Error::new(EBADF))?;
+
+        let Handle::ResourceExternal((path, _)) = &*handle else {
             unreachable!()
         };
-        let Handle::ResourceExternal((path, _)) = &*v else {
-            unreachable!()
-        };
-        return Ok(writer.write(path.as_bytes()).map_err(|_| Error::new(EIO))?);
+        writer.write(path.as_bytes()).map_err(|_| Error::new(EIO))
     }
 
     async fn flink(&mut self, id: usize, url: &str, ctx: &CallerCtx) -> Result<usize> {

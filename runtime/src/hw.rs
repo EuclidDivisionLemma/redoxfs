@@ -181,15 +181,17 @@ mod os {
         // find out why
         let thread_fd = libredox::call::current_thread_fd_unstable();
 
-        let sched_affinity = libredox::call::dup(thread_fd, b"sched-affinity").unwrap();
+        let sched_affinity =
+            libredox::Fd::new(libredox::call::dup(thread_fd, b"sched-affinity").unwrap());
         let mut cpuset = CpuSet::empty();
-        libredox::call::read(sched_affinity, unsafe {
-            slice::from_raw_parts_mut(
-                core::ptr::from_mut(&mut cpuset) as *mut u8,
-                size_of::<CpuSet>(),
-            )
-        })
-        .unwrap();
+        sched_affinity
+            .read(unsafe {
+                slice::from_raw_parts_mut(
+                    core::ptr::from_mut(&mut cpuset) as *mut u8,
+                    size_of::<CpuSet>(),
+                )
+            })
+            .unwrap();
         let cpuset = super::Bitset(bytemuck::cast_slice(cpuset.raw()).to_vec());
         let mut nodeset = CpuSet::empty();
         let mut hashmap = HashMap::new();
