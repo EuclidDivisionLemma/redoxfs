@@ -1,7 +1,5 @@
 use std::sync::{Arc, Condvar};
 
-use concurrent_queue::ConcurrentQueue;
-
 use crate::{
     NUM_WORKERS,
     hw::{Bitset, HwInfo},
@@ -60,48 +58,6 @@ pub struct Runtime<T> {
     thread_pool: Vec<(usize, ThreadPool)>, // (numa node id, threadpool)
     worker_data: Vec<Option<T>>,
     pub condvar: Arc<Condvar>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Sender<T>(Arc<ConcurrentQueue<T>>);
-
-#[derive(Debug, Clone)]
-pub struct Receiver<T>(Arc<ConcurrentQueue<T>>);
-
-impl<T> Sender<T> {
-    pub fn send(&self, v: T) {
-        self.0.push(v).map_err(|_| ()).unwrap();
-    }
-
-    pub fn closed(&self) -> bool {
-        self.0.is_closed()
-    }
-
-    pub fn close(self) {
-        if self.0.is_closed() {
-            unreachable!()
-        }
-
-        self.0.close();
-    }
-
-    pub fn empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl<T> Receiver<T> {
-    pub fn recv(&self) -> T {
-        self.0.pop().map_err(|_| ()).unwrap()
-    }
-
-    pub fn closed(&self) -> bool {
-        self.0.is_closed()
-    }
-
-    pub fn empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 impl<T: Send + 'static> Runtime<T> {

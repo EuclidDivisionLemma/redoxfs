@@ -17,7 +17,7 @@ use std::{
     },
 };
 
-pub use runner::{Receiver, Runtime, Sender};
+pub use runner::Runtime;
 
 use syscall::error::Result;
 
