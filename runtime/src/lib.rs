@@ -59,7 +59,7 @@ pub static THREADS_READY: AtomicBool = AtomicBool::new(false);
 /// This must set to `true` if and only if there's a single thread handling a single request
 /// at a time, moving to others only after the former finishes. Crucially, this means that even when
 /// using only a single worker thread, multiple async tasks must not be spawned.
-pub static NO_PREEMPTION: OnceLock<bool> = OnceLock::new();
+pub static SYNCHRONOUS: OnceLock<bool> = OnceLock::new();
 
 /// When a new transaction is created, this counter is incremented. After a transaction commits,
 /// this is decremented. This is used to wait for all ongoing transactions to complete.

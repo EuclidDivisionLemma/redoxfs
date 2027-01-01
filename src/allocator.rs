@@ -3,7 +3,7 @@ use crate::header::Header;
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::{fmt, mem, ops, slice, sync::atomic::AtomicUsize};
 use endian_num::Le;
-use runtime::NO_PREEMPTION;
+use runtime::SYNCHRONOUS;
 
 use crate::{BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, BlockPtr, BlockTrait, Node, TreePtr};
 
@@ -144,7 +144,7 @@ impl Allocator {
 
     /// Deallocate the given block, marking it "free" so that it can be re-used later.
     pub fn deallocate(&mut self, addr: BlockAddr) {
-        if NO_PREEMPTION.get().copied().unwrap_or(false) {
+        if SYNCHRONOUS.get().copied().unwrap_or(false) {
             self.deallocate_inner(addr, true);
         } else {
             self.deallocate_inner(addr, false);

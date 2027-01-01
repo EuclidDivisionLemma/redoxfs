@@ -3,9 +3,7 @@ use concurrent_queue::ConcurrentQueue;
 use core::sync::atomic::AtomicBool;
 use futures_lite::future::yield_now;
 use redox_scheme::{Request, RequestKind, Response, SignalBehavior, Socket, scheme::SchemeAsync};
-use runtime::{
-    NO_PREEMPTION, NUM_WORKERS, ONGOING_TRANSACTIONS, Runtime, THREAD_ID, THREADS_READY,
-};
+use runtime::{NUM_WORKERS, ONGOING_TRANSACTIONS, Runtime, SYNCHRONOUS, THREAD_ID, THREADS_READY};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::{io, sync::Condvar};
@@ -206,7 +204,7 @@ where
     let num_workers = (hw_info.cpuset().entries().count() - 1).max(1);
 
     if num_workers == 1 {
-        NO_PREEMPTION.set(true).expect("first time set");
+        SYNCHRONOUS.set(true).expect("first time set");
     }
     NUM_WORKERS.set(num_workers).unwrap();
 

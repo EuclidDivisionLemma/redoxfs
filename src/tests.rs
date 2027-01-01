@@ -1,4 +1,4 @@
-use runtime::NO_PREEMPTION;
+use runtime::SYNCHRONOUS;
 
 use crate::{
     ALLOC_GC_THRESHOLD, BLOCK_SIZE, BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList,
@@ -18,7 +18,7 @@ where
     T: Send + Sync + 'static,
     F: AsyncFnOnce(FileSystem<DiskSparse>) -> T + Send + Sync + 'static,
 {
-    let _ = NO_PREEMPTION.set(true);
+    let _ = SYNCHRONOUS.set(true);
     let disk_path = format!("image{}.bin", IMAGE_SEQ.fetch_add(1, Relaxed));
 
     let res = {

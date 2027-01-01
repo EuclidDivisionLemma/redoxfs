@@ -71,5 +71,5 @@ mod unmount;
 #[cfg(all(feature = "std", test))]
 mod tests;
 
-pub use runtime::NO_PREEMPTION;
+pub use runtime::SYNCHRONOUS;
 pub use runtime::THREADS_READY;
