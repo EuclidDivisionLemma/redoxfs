@@ -1,5 +1,6 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use syscall::EBADF;
 use syscall::error::{EIO, Error, Result};
 
 use crate::disk::Disk;

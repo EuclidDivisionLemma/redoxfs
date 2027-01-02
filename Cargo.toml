@@ -114,6 +114,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [dev-dependencies]
 assert_cmd = "2.0.17"
+shuttle = "0.9.12"
 
 [patch.crates-io]
 redox-scheme = { git = "https://gitlab.redox-os.org/EuclidDivisionLemma/redox-scheme", branch = "conc" }

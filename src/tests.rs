@@ -1,29 +1,30 @@
-use runtime::SYNCHRONOUS;
+use pollster::FutureExt;
+use runtime::{SYNCHRONOUS, THREADS_READY};
 
 use crate::{
     ALLOC_GC_THRESHOLD, BLOCK_SIZE, BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList,
-    DiskSparse, FileSystem, Node, TreePtr,
+    DiskFile, DiskSparse, FileSystem, Node, TreePtr,
     htree::{HTREE_IDX_ENTRIES, HTreeHash, HTreeNode, HTreePtr},
     transaction::{FsCtx, level_data, level_data_mut},
 };
-use core::panic;
-use std::sync::atomic::Ordering::Relaxed;
+use core::{panic, time::Duration};
 use std::{fs, time};
+use std::{fs::File, sync::atomic::Ordering::Relaxed};
 use std::{path::Path, sync::atomic::AtomicUsize};
 
 static IMAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
+const IMAGE_SIZE: u64 = 1024 * 1024 * 1024;
 
 async fn with_redoxfs<T, F>(callback: F) -> T
 where
     T: Send + Sync + 'static,
-    F: AsyncFnOnce(FileSystem<DiskSparse>) -> T + Send + Sync + 'static,
+    F: AsyncFnOnce(FileSystem<DiskSparse>) -> T,
 {
     let _ = SYNCHRONOUS.set(true);
     let disk_path = format!("image{}.bin", IMAGE_SEQ.fetch_add(1, Relaxed));
 
     let res = {
-        let disk =
-            DiskSparse::create(dbg!(Path::new(disk_path.as_str())), 1024 * 1024 * 1024).unwrap();
+        let disk = DiskSparse::create(dbg!(Path::new(disk_path.as_str())), IMAGE_SIZE).unwrap();
 
         let ctime = dbg!(time::SystemTime::now().duration_since(time::UNIX_EPOCH)).unwrap();
         let fs = FileSystem::create(disk, None, ctime.as_secs(), ctime.subsec_nanos())
@@ -1127,4 +1128,208 @@ async fn split_htree_with_multiple_levels_using_duplicates() {
         .unwrap();
     })
     .await;
+}
+
+#[test]
+fn simultaneous_tree_insertions() {
+    let fut = async || {
+        let q = scc::HashSet::new();
+
+        with_redoxfs(async |mut fs| {
+            THREADS_READY.store(true, core::sync::atomic::Ordering::Release);
+
+            let bptr = fs
+                .tx(async |tx| unsafe {
+                    let data = BlockData::new(
+                        tx.allocate(&mut FsCtx, BlockMeta::default()).await?,
+                        Node::default(),
+                    );
+                    let ptr = data.create_ptr();
+                    tx.write_block(data)?;
+                    Ok(ptr)
+                })
+                .await
+                .unwrap();
+
+            let mut fs1 = fs.clone();
+            let mut fs2 = fs.clone();
+            let mut fs3 = fs.clone();
+            let mut fs4 = fs.clone();
+
+            shuttle::thread::scope(|scope| {
+                let t1 = scope.spawn(|| {
+                    fs1.tx(async |tx| {
+                        for _ in 0..100 {
+                            let ptr: TreePtr<Node> = tx.insert_tree(bptr).await?;
+                            q.insert_async(ptr.id()).await.unwrap();
+                        }
+                        Ok(())
+                    })
+                    .block_on()
+                    .unwrap();
+                });
+
+                let t2 = scope.spawn(|| {
+                    fs2.tx(async |tx| {
+                        for _ in 0..100 {
+                            let ptr: TreePtr<Node> = tx.insert_tree(bptr).await?;
+                            q.insert_async(ptr.id()).await.unwrap();
+                        }
+                        Ok(())
+                    })
+                    .block_on()
+                    .unwrap();
+                });
+
+                let t3 = scope.spawn(|| {
+                    fs3.tx(async |tx| {
+                        for _ in 0..100 {
+                            let ptr: TreePtr<Node> = tx.insert_tree(bptr).await?;
+                            q.insert_async(ptr.id()).await.unwrap();
+                        }
+                        Ok(())
+                    })
+                    .block_on()
+                    .unwrap();
+                });
+
+                let t4 = scope.spawn(|| {
+                    fs4.tx(async |tx| {
+                        for _ in 0..100 {
+                            let ptr: TreePtr<Node> = tx.insert_tree(bptr).await?;
+                            q.insert_async(ptr.id()).await.unwrap();
+                        }
+                        Ok(())
+                    })
+                    .block_on()
+                    .unwrap();
+                });
+
+                t1.join().unwrap();
+                t2.join().unwrap();
+                t3.join().unwrap();
+                t4.join().unwrap();
+            });
+
+            assert!(q.len() == 400);
+            let mut it = q.begin_async().await;
+            while let Some(id) = it {
+                fs.tx(async |tx| tx.read_tree(TreePtr::<Node>::new(*id)).await)
+                    .await
+                    .unwrap();
+                it = id.next_async().await;
+            }
+        })
+        .await
+    };
+    shuttle::check_random(move || pollster::block_on(fut()), 50);
+}
+
+#[test]
+fn simultaneous_write() {
+    static FILE_NAME: &str = "garbage.txt";
+
+    static SAMPLE_TEXT: &str = "Lorem ipsum dolor sit amet consectetur adipiscing elit. Ex sapien vitae
+    pellentesque sem placerat in id. Pretium tellus duis convallis tempus leo eu aenean. Urna tempor
+    pulvinar vivamus fringilla lacus nec metus. Iaculis massa nisl malesuada lacinia integer nunc posuere.
+    Semper vel class aptent taciti sociosqu ad litora. Conubia nostra inceptos himenaeos orci varius
+    natoque penatibus. Dis parturient montes nascetur ridiculus mus donec rhoncus. Nulla molestie
+    mattis scelerisque maximus eget fermentum odio. Purus est efficitur laoreet mauris pharetra
+    vestibulum fusce.";
+
+    static LEN: u64 = SAMPLE_TEXT.len() as u64;
+
+    let image_no = IMAGE_SEQ.fetch_add(1, Relaxed);
+    let path = format!("image{image_no}.bin");
+
+    // todo: Creating a node inside shuttle::check_random causes a segfault. Could it
+    // be a bug in shuttle?
+    let fut = async {
+        let file = DiskSparse::create(dbg!(&Path::new(&path)), IMAGE_SIZE).unwrap();
+        let mut fs = FileSystem::create(file, None, 1, 0).await.unwrap();
+
+        fs.tx(async |tx| {
+            tx.create_node(TreePtr::root(), FILE_NAME, Node::MODE_FILE, 1, 0)
+                .await
+        })
+        .await
+        .unwrap()
+        .ptr()
+    };
+    let node_ptr = fut.block_on();
+
+    let f = async move |path: &str| {
+        let file = DiskFile::open(&Path::new(path)).expect("Failed to open created file");
+
+        let disk = DiskSparse {
+            file,
+            max_size: IMAGE_SIZE,
+        };
+        let mut fs = FileSystem::open(disk, None, None, false)
+            .await
+            .expect("Failed to open fs");
+        let mut fs1 = fs.clone();
+        let mut fs2 = fs.clone();
+        let mut fs3 = fs.clone();
+
+        shuttle::thread::scope(|scope| {
+            let j1 = scope.spawn(move || {
+                fs1.tx(async |tx| {
+                    tx.write_node(node_ptr, 0, SAMPLE_TEXT.as_bytes(), 1, 0)
+                        .await
+                })
+                .block_on()
+                .unwrap();
+            });
+
+            let j2 = scope.spawn(move || {
+                fs2.tx(async |tx| {
+                    tx.write_node(node_ptr, LEN * 2, SAMPLE_TEXT.as_bytes(), 1, 0)
+                        .await
+                })
+                .block_on()
+                .unwrap();
+            });
+
+            let j3 = scope.spawn(move || {
+                fs3.tx(async |tx| {
+                    tx.write_node(node_ptr, LEN * 4, SAMPLE_TEXT.as_bytes(), 1, 0)
+                        .await
+                })
+                .block_on()
+                .unwrap();
+            });
+
+            j1.join().unwrap();
+            j2.join().unwrap();
+            j3.join().unwrap();
+
+            let mut v = Vec::new();
+            v.resize(LEN as usize, 0);
+
+            fs.tx(async |tx| tx.read_node(node_ptr, 0, &mut v, 2, 0).await)
+                .block_on()
+                .unwrap();
+            assert!(v.as_slice() == SAMPLE_TEXT.as_bytes());
+            v.clear();
+            v.resize(LEN as usize, 0);
+
+            fs.tx(async |tx| tx.read_node(node_ptr, LEN * 2, &mut v, 2, 0).await)
+                .block_on()
+                .unwrap();
+            assert!(v.as_slice() == SAMPLE_TEXT.as_bytes());
+            v.clear();
+            v.resize(LEN as usize, 0);
+
+            fs.tx(async |tx| tx.read_node(node_ptr, LEN * 4, &mut v, 2, 0).await)
+                .block_on()
+                .unwrap();
+            assert!(v.as_slice() == SAMPLE_TEXT.as_bytes());
+        })
+    };
+    {
+        let path = path.clone();
+        shuttle::check_random(move || f(&path).block_on(), 50);
+    }
+    dbg!(std::fs::remove_file(&Path::new(&path))).unwrap();
 }
